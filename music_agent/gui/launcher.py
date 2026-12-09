@@ -51,7 +51,7 @@ async def serve(host: str, port: int, start_bot: bool, open_browser: bool, orche
     server = uvicorn.Server(uvicorn.Config(create_app(runtime), host=host, port=port,
                                            log_config=None, access_log=False))
     url = f"http://{host}:{port}"
-    await runtime.start(orchestrate=orchestrate)
+    await runtime.start(orchestrate=orchestrate, dispatch_schedule=start_bot or orchestrate)
     if start_bot:
         runtime.bot.start()
     if open_browser:

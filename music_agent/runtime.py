@@ -33,6 +33,7 @@ from music_agent.agent.tools import MusicTools
 from music_agent.app import App
 from music_agent.discord_bot import BotRunner
 from music_agent.orchestrator import Orchestrator
+from music_agent.playback_schedule import PlaybackSchedule
 
 log = logging.getLogger(__name__)
 
@@ -148,7 +149,7 @@ class Runtime:
         self.app = app
         self._agent_factory = agent_factory
         self.tools = MusicTools(app.config, app.player, app.provider, memory=app.memory,
-                                weather=app.weather, watcher=app.watcher, playlists=app.playlists)
+                                weather=app.weather, watcher=app.watcher, playlists=app.playlists, controls=app.controls)
         self.tools.source = "gui"
         self.curator = CuratorTools(self.tools, app.trackinfo)
         self.bot = BotRunner(app, agent_factory)
@@ -183,24 +184,50 @@ class Runtime:
     async def _run_orchestrator(self, message: str) -> dict[str, Any]:
         """Wake the orchestrator agent with a fresh conversation (and a fresh DJ), so each run stays cheap."""
         orchestrator = self.conversation(ORCHESTRATOR, role="orchestrator")
+        auto_dj = self.conversation(AUTO_DJ, role="dj")
+        auto_dj.agent.tools.auto_revision = self.orchestrator.check_revision
         await orchestrator.reset()
-        await self.conversation(AUTO_DJ, role="dj").reset()
+        await auto_dj.reset()
         return await _collect(orchestrator, message)
 
-    async def start(self, orchestrate: bool = True) -> None:
+    async def continue_day_plan(self) -> dict[str, Any]:
+        """Release manual quiet and immediately ask the orchestrator for the current slot's music."""
+        async with self.app.controls.lock:
+            self.app.controls.revision += 1
+            if self.app.controls.schedule:
+                self.app.controls.schedule.cancel_pause_resumes()
+            revision = self.app.controls.revision
+        result = await self.orchestrator.check(continue_plan=True, requested_revision=revision)
+        return {"action": result["action"], "note": result.get("error") or result.get("reply") or result["reason"]}
+
+    async def start(self, orchestrate: bool = True, dispatch_schedule: bool | None = None) -> None:
         """Start background work: the playback watcher, and the orchestrator.
 
         Args:
             orchestrate: Also follow the day plan. Only one process should
                 (a test GUI started with ``--no-bot`` doesn't).
+            dispatch_schedule: Run the one-shot playback clock. Defaults to orchestrate.
         """
         if self.app.watcher:
             self.app.watcher.start()
+        if (dispatch_schedule if dispatch_schedule is not None else orchestrate) and self.app.memory:
+            if self.app.controls.schedule is None:
+                scheduled = MusicTools(self.app.config, self.app.player, self.app.provider, memory=self.app.memory,
+                                       watcher=self.app.watcher, controls=self.app.controls)
+                scheduled.source = "dj"
+                self.app.controls.schedule = PlaybackSchedule(self.app.memory.db, scheduled.run_scheduled,
+                                                              player=self.app.player, lock=self.app.controls.lock)
+            self.app.controls.schedule.start()
         if orchestrate:
+            self.app.controls.continue_plan = self.continue_day_plan
             self.orchestrator.start()
 
     async def stop(self) -> None:
         """Stop the orchestrator, the bot, the conversations and the watcher."""
+        self.app.controls.continue_plan = None
+        if self.app.controls.schedule:
+            await self.app.controls.schedule.stop()
+            self.app.controls.schedule = None
         await self.orchestrator.stop()
         await self.bot.stop()
         for conv in self._conversations.values():

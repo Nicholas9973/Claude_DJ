@@ -6,9 +6,11 @@ from datetime import datetime, timedelta
 import pytest
 
 from music_agent import dayplan
+from music_agent.agent.tools import MusicTools, ToolError
 from music_agent.app import App
 from music_agent.dayplan import DayPlan, Slot
-from music_agent.orchestrator import Orchestrator, Situation, decide, slot_key
+from music_agent.orchestrator import Orchestrator, Situation, decide, recent_styles, slot_key
+from music_agent.playback_schedule import PlaybackSchedule
 from tests.fakes import CATALOGUE, Clock, make_memory, make_tools, run
 
 NINE = datetime(2026, 10, 14, 9, 0)      # a Wednesday; wake 08:00, bed 23:00
@@ -25,7 +27,7 @@ def situation(now=NINE, **kw):
 
 
 def key(now, mood="gentle"):
-    return slot_key(now, next(s for s in plan().slots if s.mood == mood))
+    return slot_key(plan().plan_day(now), next(s for s in plan().slots if s.mood == mood))
 
 
 @pytest.mark.parametrize(("kw", "action"), [
@@ -65,7 +67,18 @@ def test_quiet_parts_of_the_day_start_nothing():
     late = NINE.replace(hour=22, minute=30)
     first = decide(situation(now=late))
     assert first.action == "adopt" and first.slot.quiet
-    assert decide(situation(now=late, acted_slot=slot_key(late, first.slot))).action == "idle"
+    assert decide(situation(now=late, acted_slot=slot_key(late.date(), first.slot))).action == "idle"
+
+
+def test_a_bedtime_after_midnight_keeps_the_evening_going():
+    p = plan(sleep="02:00")
+    evening = NINE.replace(hour=23, minute=30)
+    after_midnight = evening + timedelta(hours=1)
+    dinner = slot_key(evening.date(), next(s for s in p.slots if s.mood == "dinner"))
+    assert decide(situation(now=after_midnight, plan=p, playing=True, remaining=10,
+                            acted_slot=dinner)).action == "idle"         # same slot, not a new day
+    assert decide(situation(now=after_midnight.replace(hour=1, minute=5), plan=p)).slot.quiet   # sleep-1h = 01:00
+    assert decide(situation(now=after_midnight.replace(hour=2, minute=5), plan=p)).action == "idle"
 
 
 # ----------------------------------------------------------------- the loop, with fake speakers
@@ -122,6 +135,73 @@ def test_resuming_ends_the_quiet(orch):
     assert run(o.check())["action"] == "unquiet" and memory.quiet_since() is None
 
 
+def test_finishing_a_song_blocks_topups_then_holds_quiet(orch):
+    o, player, memory, clock, sent = orch
+    tools = MusicTools(player.config, player, player.provider, memory=memory, controls=o.app.controls)
+    player.play(CATALOGUE[:5], rooms="Night")
+    player.skip()
+    before = player.now_playing()
+    run(tools.playback_control("stop_after_track"))
+    after = player.now_playing()
+    assert (after.title, after.queue_position, after.state) == (before.title, 2, "PLAYING")
+    assert after.queue_length == 2 and after.rooms == ["Night"]
+    assert run(o.check())["action"] == "idle" and not sent
+    player.stop()  # Sonos reaches the end of its queue
+    clock.t += timedelta(minutes=3)
+    assert run(o.check())["action"] == "quiet" and memory.quiet_since() == clock.t
+    assert run(o.check())["action"] == "idle" and not sent
+
+
+def test_timed_pause_can_outlast_the_usual_quiet_period(orch):
+    o, player, memory, clock, sent = orch
+    tools = MusicTools(player.config, player, player.provider, memory=memory, controls=o.app.controls)
+    tools.controls.schedule = PlaybackSchedule(memory.db, tools.run_scheduled, clock)
+    player.play(CATALOGUE[:3])
+    run(tools.playback_control("pause", minutes=240))
+    clock.t += timedelta(hours=3, minutes=5)
+    assert run(o.check())["action"] == "idle" and not sent
+    clock.t += timedelta(minutes=55)
+    run(tools.controls.schedule.run_due())
+    assert player.now_playing().state == "PLAYING"
+
+
+def test_explicit_handoff_ignores_recent_action_and_manual_stop(orch):
+    o, player, memory, _, sent = orch
+    run(o.check())
+    player.play(CATALOGUE[:5])
+    run(o.check())
+    player.pause()
+    memory.start_quiet("dj")
+    entry = run(o.check(continue_plan=True))
+    assert memory.quiet_since() is None and entry["action"] == "continue_plan"
+    assert len(sent) == 2 and "gentle" in sent[-1]
+    assert run(o.check())["action"] == "idle" and memory.quiet_since() is None
+
+
+@pytest.mark.parametrize("opts", [{"plan": plan(enabled=False)}, {"in_safety_quiet": True},
+                                 {"now": NINE.replace(hour=23, minute=30)}, {"now": NINE.replace(hour=22, minute=30)}])
+def test_handoff_respects_plan_and_safety_windows(opts):
+    assert not decide(situation(**opts), continue_plan=True).wakes_agent
+
+
+def test_automatic_replacement_preserves_active_track_and_yields_to_newer_stop(orch):
+    o, player, memory, _, _ = orch
+    auto = MusicTools(player.config, player, player.provider, memory=memory, controls=o.app.controls)
+    user = MusicTools(player.config, player, player.provider, memory=memory, controls=o.app.controls)
+    auto.source, auto.auto_revision = "auto", o.app.controls.revision
+    player.play(CATALOGUE[:5])
+    player.skip()
+    previous = player.now_playing()
+    out = run(auto.play_item(CATALOGUE[-1].ref, mode="replace"))
+    current = player.now_playing()
+    assert out["mode"] == "replace_upcoming"
+    assert current.title == previous.title and current.queue_position == 2 and current.queue_length == 3
+    run(user.playback_control("stop_after_track"))
+    with pytest.raises(ToolError, match="superseded"):
+        run(auto.play_item(CATALOGUE[-1].ref, mode="append"))
+    assert player.now_playing().queue_length == 2
+
+
 def test_plan_edits_apply_at_the_next_check(orch):
     o, _, _, _, sent = orch
     dayplan.save(plan(enabled=False), o.app.day_plan_path)
@@ -145,7 +225,7 @@ def test_stopping_through_the_dj_or_gui_starts_a_quiet_period_and_music_ends_it(
     run(tools.play_tracks([{"title": "So What", "artist": "Miles Davis"}]))
     out = run(tools.playback_control("stop"))
     assert "day plan" in out["note"] and memory.quiet_since() is not None
-    run(tools.play_tracks([{"title": "So What", "artist": "Miles Davis"}]))
+    run(tools.play_tracks([{"title": "Chan Chan", "artist": "Buena Vista Social Club"}]))
     assert memory.quiet_since() is None
     # The orchestrator's own DJ never starts or ends a quiet period.
     tools.source = "auto"
@@ -183,6 +263,22 @@ def test_new_parts_nudge_the_volume_on_top_of_your_own_changes(orch):
     assert "volume" not in run(o.check())            # once per part
 
 
+def test_a_slot_volume_change_yields_to_the_requested_fade(orch):
+    o, player, memory, clock, _ = orch
+    tools = MusicTools(player.config, player, player.provider, memory=memory, controls=o.app.controls, now_fn=clock)
+    tools.controls.schedule = PlaybackSchedule(memory.db, tools.run_scheduled, clock,
+                                               player=player, lock=tools.controls.lock)
+    clock.t = clock.t.replace(hour=13, minute=45)
+    run(o.check())
+    run(tools.fade_volume(6, 60, start_level=12))
+    clock.t += timedelta(minutes=20)
+    run(tools.controls.schedule.run_due())
+    assert "volume" not in run(o.check()) and player.now_playing().volume == 10
+    clock.t += timedelta(minutes=40)
+    run(tools.controls.schedule.run_due())
+    assert "volume" not in run(o.check()) and player.now_playing().volume == 6
+
+
 def test_parts_missed_between_checks_are_caught_up(orch):
     o, player, _, clock, _ = orch
     run(o.check())
@@ -215,8 +311,9 @@ def test_bedtime_fade_stops_then_puts_the_volume_back(orch):
     o, player, memory, clock, sent = orch
     o.fade_seconds = 0
     dayplan.save(plan(sleep="22:30"), o.app.day_plan_path)    # bedtime before the safety quiet hours
-    player.play(CATALOGUE[:6])
-    memory.record_plays(CATALOGUE[:6], None, "auto", "me")      # queued by the orchestrator's DJ
+    tools = MusicTools(player.config, player, player.provider, memory=memory, controls=o.app.controls)
+    tools.source = "auto"
+    run(tools._queue(CATALOGUE[:6], "replace", None))
     player.set_volume(11)
     clock.t = clock.t.replace(hour=22, minute=35)
     out = run(o.check())
@@ -233,6 +330,34 @@ def test_bedtime_leaves_music_you_chose(orch):
     o.fade_seconds = 0
     player.play(CATALOGUE[:6])
     memory.record_plays(CATALOGUE[:6], None, "dj", "me")
+    tools = MusicTools(player.config, player, player.provider, memory=memory, controls=o.app.controls)
+    tools.source = "auto"
+    run(tools._queue(CATALOGUE[6:7], "append", None))
     clock.t = clock.t.replace(hour=23, minute=5)
     assert run(o.check())["action"] == "idle" and player.now_playing().state == "PLAYING"
+    for _ in range(6):
+        player.skip()
+    assert run(o.check())["action"] == "bedtime"
 
+
+
+def test_the_wake_up_note_lists_recent_styles_for_this_part_of_the_day():
+    p = plan()
+    dinner = next(sl for sl in p.slots if sl.mood == "dinner")
+    styles = [(NINE.replace(day=12, hour=19), "70s soul"), (NINE.replace(day=12, hour=19, minute=50), "70s soul"),
+              (NINE.replace(day=12, hour=15), "funk"),                 # another part of the day
+              (NINE.replace(day=13, hour=18, minute=30), "bossa nova"),
+              (NINE.replace(hour=9), "folk"), (NINE.replace(hour=15), "disco")]
+    lines = recent_styles(p, NINE.replace(hour=18, minute=5), dinner, styles)
+    assert lines == ["This part of the day on recent days (newest first): Tue bossa nova; Mon 70s soul.",
+                     "Styles played so far today: folk; disco."]
+    assert recent_styles(p, NINE, dinner, []) == []
+
+
+def test_the_wake_up_note_includes_the_styles_from_memory():
+    memory = make_memory(Clock(NINE.replace(day=13, hour=18, minute=30)))
+    request = memory.start_request("[Day plan] About an hour of bossa nova")
+    memory.set_request_genre(request, "bossa nova")
+    assert memory.day_plan_genres(7) == [(NINE.replace(day=13, hour=18, minute=30), "bossa nova")]
+    memory.start_request("play some jazz")                          # the person's own: not listed
+    assert len(memory.day_plan_genres(7)) == 1

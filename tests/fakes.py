@@ -36,7 +36,10 @@ class FakeGroup:
 class FakeSpeaker:
     def __init__(self, house, name, volume):
         self.house, self.player_name, self.volume = house, name, volume
+        self.uid, self.queue_version = name, 1
         self.queue_items, self.state, self.current = [], "STOPPED", 0
+        self.play_mode = "NORMAL"
+        self.avTransport = SimpleNamespace(RemoveTrackRangeFromQueue=self._remove_range)
         self.calls = []
         self.stale_reads = 0  # > 0: the next N `.group` reads return None (stale SoCo cache)
         self.zone_group_state = SimpleNamespace(clear_cache=lambda: None)
@@ -66,10 +69,23 @@ class FakeSpeaker:
     # queue / transport (only meaningful on a coordinator)
     def clear_queue(self):
         self.queue_items = []
+        self.queue_version += 1
+
+    def _remove_range(self, args):
+        opts = dict(args)
+        start = opts["StartingIndex"] - 1
+        assert opts["UpdateID"] == self.queue_version
+        self.current -= max(0, min(self.current - start, opts["NumberOfTracks"]))
+        del self.queue_items[start:start + opts["NumberOfTracks"]]
+        self.queue_version += 1
+
+    def get_current_media_info(self):
+        return {"uri": "x-rincon-queue:test#0"}
 
     def add_to_queue(self, item, position=0):
         if getattr(item, "fail", False):
             raise Refused("UPnP Error 800 received")
+        self.queue_version += 1
         if position:
             self.queue_items.insert(position - 1, item)
             return position
@@ -105,7 +121,11 @@ class FakeSpeaker:
         return len(self.queue_items)
 
     def get_queue(self, max_items=20):
-        return [SimpleNamespace(title=i.title, creator="") for i in self.queue_items[:max_items]]
+        from soco.data_structures import Queue
+
+        return Queue([SimpleNamespace(title=i.title, creator="") for i in self.queue_items[:max_items]],
+                     number_returned=min(self.queue_size, max_items), total_matches=self.queue_size,
+                     update_id=self.queue_version)
 
 
 class FakeProvider(MusicProvider):

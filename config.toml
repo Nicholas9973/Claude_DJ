@@ -16,7 +16,8 @@ hosts = []
 discovery_timeout = 5
 
 [agent]
-# The DJ's model: "sonnet" (default), "haiku" (faster, uses less of your credit) or "opus".
+# Each role accepts a Claude alias or model ID, "codex" (ChatGPT subscription),
+# or "codex:<model-id>". The System page lists models from your signed-in Codex CLI.
 model = "sonnet"
 # The curator's model. It runs less often, so it gets the strongest one.
 # All three can also be changed on the GUI's System page (that choice wins over these).
@@ -65,6 +66,9 @@ start_bot = true
 [safety]
 # Enforced in code; the agent cannot override these.
 max_volume = 35
+# Quiet hours: set quiet_enabled = true to turn them back on.
+# (The day plan already starts nothing between bedtime and wake-up.)
+quiet_enabled = false
 quiet_start = "23:59"
 quiet_end = "08:00"
 # "block": refuse to start playback during quiet hours

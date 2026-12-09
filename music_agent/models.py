@@ -133,6 +133,17 @@ class RoomVolume:
 
 
 @dataclass
+class QueueSelection:
+    """Positions occupied by a new selection in a particular version of a Sonos queue."""
+
+    coordinator: str
+    before_version: int
+    version: int
+    first: int
+    last: int
+
+
+@dataclass
 class PlayResult:
     """Outcome of a ``Player.play`` call.
 
@@ -141,9 +152,12 @@ class PlayResult:
         failed: ``(item, error message)`` for items that could not be queued.
         rooms: Room names playing the queue.
         volume: Volume the group plays at.
+        note: A warning when the selection queued but a follow-up queue edit failed.
     """
 
     queued: list[MediaItem] = field(default_factory=list)
     failed: list[tuple[MediaItem, str]] = field(default_factory=list)
     rooms: list[str] = field(default_factory=list)
     volume: int | None = None
+    note: str | None = None
+    selection: QueueSelection | None = None

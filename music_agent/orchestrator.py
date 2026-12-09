@@ -9,8 +9,8 @@ something needs doing (``decide``), and only then the orchestrator agent decides
 - a new part of the day plan started, unless you chose the current music
   yourself recently (``respect_requests_minutes`` in the plan).
 
-At bedtime, if the music still playing is the orchestrator's own (the latest
-queued tracks came from it), the volume is faded out over ``FADE_SECONDS`` and
+At bedtime, if the current queue position belongs to the orchestrator's own
+selection, the volume is faded out over ``FADE_SECONDS`` and
 the music stopped; the volume is then put back, silently, so the next music
 doesn't start at zero. Music you chose yourself is left alone, and it fades at
 most once a night, so pressing play again isn't fought.
@@ -53,6 +53,7 @@ FADE_STEPS = 12
 FADE_ONCE_HOURS = 12       # after a bedtime fade, don't fade again for this long (you pressed play again)
 MORNING_RESET_HOURS = 2    # the morning volume reset happens only this long after waking (not after a mid-day restart)
 PLAYING_STATES = ("PLAYING", "TRANSITIONING")
+STYLE_DAYS = 7             # the wake-up note lists the styles of this part of the day over this many days
 
 RunAgent = Callable[[str], Awaitable[dict[str, Any]]]   # message -> {"reply", "steps", "error"}
 
@@ -70,7 +71,7 @@ class Situation:
         was_remaining: Tracks left at the previous check.
         quiet_until: The person stopped the music; stay quiet until then.
         user_music_at: When the person last started music themselves (not the orchestrator).
-        music_is_ours: The latest queued tracks came from the orchestrator (its DJ).
+        music_is_ours: The active track belongs to the orchestrator's selection.
         faded_at: When the orchestrator last faded the music out at bedtime.
         last_action: When the orchestrator last asked the DJ for music.
         acted_slot: The slot (``slot_key``) the orchestrator last played for.
@@ -90,6 +91,7 @@ class Situation:
     last_action: datetime | None = None
     acted_slot: str | None = None
     in_safety_quiet: bool = False
+    finish_then_quiet: bool = False
 
 
 @dataclass
@@ -115,19 +117,56 @@ class Decision:
     @property
     def wakes_agent(self) -> bool:
         """True if Claude should be asked."""
-        return self.action in ("start", "top_up", "new_slot")
+        return self.action in ("start", "top_up", "new_slot", "continue_plan")
 
 
-def slot_key(now: datetime, slot: Slot) -> str:
-    """Identifies a slot on a given day (a new day is a new slot)."""
-    return f"{now:%Y-%m-%d}|{slot.start}|{slot.mood}"
+def slot_key(day: date, slot: Slot) -> str:
+    """Identifies a slot on a day of the plan (a new day is a new slot; see ``DayPlan.plan_day``)."""
+    return f"{day:%Y-%m-%d}|{slot.start}|{slot.mood}"
 
 
-def decide(s: Situation) -> Decision:
+def recent_styles(plan: DayPlan, now: datetime, slot: Slot, styles: list[tuple[datetime, str]]) -> list[str]:
+    """Lines for the wake-up note: this part of the day's styles on earlier days, and today's so far.
+
+    Args:
+        plan: The day plan.
+        now: The time of the check.
+        slot: The part of the day now.
+        styles: ``(when, genre)`` choices, oldest first.
+
+    Returns:
+        Up to two lines; none when there's nothing to show.
+    """
+    today = plan.plan_day(now)
+    earlier: dict[date, list[str]] = {}
+    so_far: list[str] = []
+    for when, genre in styles:
+        day = plan.plan_day(when)
+        if day == today:
+            if genre not in so_far:
+                so_far.append(genre)
+            continue
+        current = plan.current(when)
+        if current and current[1].start == slot.start and current[1].mood == slot.mood:
+            names = earlier.setdefault(day, [])
+            if genre not in names:
+                names.append(genre)
+    lines = []
+    if earlier:
+        days = sorted(earlier, reverse=True)
+        lines.append("This part of the day on recent days (newest first): "
+                     + "; ".join(f"{day:%a} {' / '.join(earlier[day])}" for day in days) + ".")
+    if so_far:
+        lines.append(f"Styles played so far today: {'; '.join(so_far)}.")
+    return lines
+
+
+def decide(s: Situation, *, continue_plan: bool = False) -> Decision:
     """Decide what a check should do. Pure: no speakers, no Claude, no clock.
 
     Args:
         s: The situation.
+        continue_plan: The listener explicitly asked for the current slot's music.
 
     Returns:
         The decision.
@@ -135,10 +174,18 @@ def decide(s: Situation) -> Decision:
     plan, now = s.plan, s.now
     if not plan.enabled:
         return Decision("idle", "the day plan is turned off")
-    wake, sleep = plan.wake_sleep(now.date())
+    if s.finish_then_quiet and not continue_plan:
+        if s.playing:
+            if s.remaining:
+                return Decision("unquiet", "new music was queued after the request to finish the song")
+            return Decision("idle", "finishing the last song before the requested quiet period")
+        if s.was_playing or (s.quiet_until and s.quiet_until > now):
+            return Decision("quiet", "the last song has ended")
+    day = plan.plan_day(now)
+    wake, sleep = plan.wake_sleep(day)
     if not plan.awake(now):
         faded_lately = s.faded_at is not None and now - s.faded_at < timedelta(hours=FADE_ONCE_HOURS)
-        if s.playing and s.music_is_ours and not faded_lately:
+        if s.playing and s.music_is_ours and not faded_lately and not continue_plan:
             return Decision("bedtime", "bedtime: fading out the day plan's music")
         return Decision("idle", f"outside waking hours ({wake:%H:%M}-{sleep:%H:%M})")
     if s.in_safety_quiet:
@@ -146,11 +193,11 @@ def decide(s: Situation) -> Decision:
 
     stopped = s.was_playing and not s.playing and (s.was_remaining is None or s.was_remaining > 1)
     started = s.was_playing is False and s.playing
-    if s.quiet_until and now < s.quiet_until:
+    if not continue_plan and s.quiet_until and now < s.quiet_until:
         if started:
             return Decision("unquiet", "music was started again, so the quiet period is over")
         return Decision("idle", f"staying quiet until {s.quiet_until:%H:%M} because the music was stopped")
-    if stopped:
+    if stopped and not continue_plan:
         return Decision("quiet", "the music was stopped or paused")
 
     current = plan.current(now)
@@ -158,17 +205,19 @@ def decide(s: Situation) -> Decision:
         return Decision("idle", "the day plan has no slots")
     at, slot = current
     here = {"slot": slot, "slot_time": f"{at:%H:%M}"}
-    if s.last_action and now - s.last_action < timedelta(minutes=MIN_GAP_MINUTES):
+    if not continue_plan and s.last_action and now - s.last_action < timedelta(minutes=MIN_GAP_MINUTES):
         return Decision("idle", "asked the DJ only a few minutes ago", **here)
     if slot.quiet:
-        if s.acted_slot != slot_key(now, slot):
+        if s.acted_slot != slot_key(day, slot):
             return Decision("adopt", "a quiet part of the day: no music is started", **here)
         return Decision("idle", "a quiet part of the day", **here)
+    if continue_plan:
+        return Decision("continue_plan", "you asked the orchestrator to choose music for the current slot", **here)
     if not s.playing:
         return Decision("start", "nothing is playing", **here)
     if s.remaining is not None and s.remaining <= TOP_UP_TRACKS:
         return Decision("top_up", f"the queue is almost finished ({s.remaining} track(s) left)", **here)
-    if s.acted_slot != slot_key(now, slot):
+    if s.acted_slot != slot_key(day, slot):
         if s.acted_slot is None:
             return Decision("adopt", "music is already playing; the plan takes over from here", **here)
         respect = timedelta(minutes=int(plan.respect_requests_minutes))
@@ -208,6 +257,7 @@ class Orchestrator:
         self.fade_seconds: float = FADE_SECONDS     # shortened in tests
         self._runs: dict[str, int] = {}
         self._lock = asyncio.Lock()
+        self.check_revision = app.controls.revision
         self._task: asyncio.Task | None = None
 
     @property
@@ -245,7 +295,7 @@ class Orchestrator:
                 log.exception("Orchestrator check failed")
             await asyncio.sleep(max(1, minutes) * 60)
 
-    async def check(self) -> dict[str, Any]:
+    async def check(self, *, continue_plan: bool = False, requested_revision: int | None = None) -> dict[str, Any]:
         """Look at the speakers and the plan, and act if needed.
 
         Returns:
@@ -256,15 +306,29 @@ class Orchestrator:
             ValueError: The day plan file is invalid.
         """
         async with self._lock:
+            self.check_revision = self.app.controls.revision
+            if requested_revision is not None and requested_revision != self.check_revision:
+                return {"time": self._now().isoformat(timespec="seconds"), "action": "idle",
+                        "reason": "a newer playback request superseded the handoff"}
+            if continue_plan:
+                # Discard the old transport observation so a stop just before this request
+                # cannot be mistaken for a fresh manual stop at the next check.
+                self._seen = None
+                if self.app.memory:
+                    self.app.memory.end_quiet()
             situation = await self._situation()
             if isinstance(situation, str):     # the speakers couldn't be read
                 self.last_check = {"time": self._now().isoformat(timespec="seconds"), "action": "idle",
                                    "reason": situation}
                 return self.last_check
-            decision = decide(situation)
+            decision = decide(situation, continue_plan=continue_plan)
+            if self.check_revision != self.app.controls.revision:
+                decision = Decision("idle", "playback changed during this check")
+            async with self.app.controls.lock:
+                volume = await self._follow_volume(situation)
             entry: dict[str, Any] = {"time": situation.now.isoformat(timespec="seconds"),
                                      "action": decision.action, "reason": decision.reason,
-                                     **await self._follow_volume(situation)}
+                                     **volume}
             if decision.slot:
                 entry["slot"] = {"time": decision.slot_time, **dayplan.slot_dict(decision.slot)}
             memory = self.app.memory
@@ -275,7 +339,7 @@ class Orchestrator:
             elif decision.action == "bedtime":
                 entry.update(await self._fade_out(situation.now))
             elif decision.action == "adopt" and decision.slot:
-                self._acted_slot = slot_key(situation.now, decision.slot)
+                self._acted_slot = slot_key(situation.plan.plan_day(situation.now), decision.slot)
             elif decision.wakes_agent:
                 entry.update(await self._wake(situation, decision))
             self.last_check = entry
@@ -306,15 +370,19 @@ class Orchestrator:
         was = self._seen
         self._seen = (playing, remaining)
         quiet_until = user_music_at = None
+        finish_then_quiet = False
         music_is_ours = False
         memory = self.app.memory
         if memory:
-            since = await asyncio.to_thread(memory.quiet_since)
-            if since:
-                quiet_until = since + timedelta(hours=float(plan.quiet_after_stop_hours))
-            last = await asyncio.to_thread(memory.last_play)
-            music_is_ours = bool(last and last["source"] == "auto")
-            if last and last["source"] != "auto":
+            active = await asyncio.to_thread(memory.active_quiet)
+            if active:
+                since, source = active
+                finish_then_quiet = source == "after_track"
+                quiet_until = self.app.controls.quiet_deadline(since, source, plan.quiet_after_stop_hours)
+            if playing and plan.enabled and not plan.awake(now):
+                music_is_ours = await asyncio.to_thread(self._playing_plan_track)
+            last = await asyncio.to_thread(memory.last_play, manual_only=True)
+            if last:
                 with contextlib.suppress(ValueError, TypeError):
                     user_music_at = datetime.fromisoformat(last["ts"])
         return Situation(now, plan, playing, remaining,
@@ -322,6 +390,7 @@ class Orchestrator:
                          quiet_until=quiet_until, user_music_at=user_music_at, last_action=self._last_action,
                          music_is_ours=music_is_ours, faded_at=self._faded_at,
                          acted_slot=self._acted_slot,
+                         finish_then_quiet=finish_then_quiet,
                          in_safety_quiet=self.app.config.safety.in_quiet_hours(now.time()))
 
     async def _wake(self, s: Situation, d: Decision) -> dict[str, Any]:
@@ -331,10 +400,15 @@ class Orchestrator:
             return {"action": "idle", "reason": f"already asked Claude {MAX_RUNS_PER_DAY} times today"}
         self._runs = {today: self._runs.get(today, 0) + 1}
         self._last_action = s.now
-        self._acted_slot = slot_key(s.now, d.slot)
-        result = await self._run_agent(self.message(s, d))
+        self._acted_slot = slot_key(s.plan.plan_day(s.now), d.slot)
+        styles = await asyncio.to_thread(self.app.memory.day_plan_genres, STYLE_DAYS) if self.app.memory else []
+        result = await self._run_agent(self.message(s, d, styles))
         return {"reply": result.get("reply", ""), "steps": result.get("steps", []),
                 **({"error": result["error"]} if result.get("error") else {})}
+
+    def _playing_plan_track(self) -> bool:
+        track = self.app.player.current_queue_track()
+        return bool(track and self.app.memory and self.app.memory.is_plan_track(*track))
 
     async def _fade_out(self, now: datetime) -> dict[str, Any]:
         """Lower the volume step by step, stop, then put the volume back (silently).
@@ -345,12 +419,25 @@ class Orchestrator:
         """
         player = self.app.player
         try:
-            start = (await asyncio.to_thread(player.now_playing)).volume
-            for i in range(1, FADE_STEPS + 1):
-                await asyncio.to_thread(player.set_volume, round(start * (FADE_STEPS - i) / FADE_STEPS))
+            original = await asyncio.to_thread(player.now_playing)
+            level = start = original.volume
+            for step in range(FADE_STEPS + 1):
+                async with self.app.controls.lock:
+                    current = await asyncio.to_thread(player.now_playing)
+                    if (self.check_revision != self.app.controls.revision or current.rooms != original.rooms
+                            or current.volume != level or current.state not in PLAYING_STATES
+                            or not await asyncio.to_thread(self._playing_plan_track)):
+                        if current.rooms == original.rooms and current.volume == level:
+                            await asyncio.to_thread(player.set_volume, start)
+                        return {"volume_note": "a newer playback request ended the bedtime fade"}
+                    if self.app.controls.schedule and self.app.controls.schedule.has_fade():
+                        self.app.controls.schedule.cancel_fades("The day plan reached bedtime.")
+                    if step == FADE_STEPS:
+                        await asyncio.to_thread(player.stop)
+                        await asyncio.to_thread(player.set_volume, start)
+                        break
+                    level = await asyncio.to_thread(player.set_volume, round(start * (FADE_STEPS - step - 1) / FADE_STEPS))
                 await asyncio.sleep(self.fade_seconds / FADE_STEPS)
-            await asyncio.to_thread(player.stop)
-            await asyncio.to_thread(player.set_volume, start)
         except Exception as exc:     # leave it be; the next check tries again
             log.warning("Orchestrator couldn't fade out at bedtime: %s", exc)
             return {"error": f"couldn't fade out: {exc}"}
@@ -368,9 +455,13 @@ class Orchestrator:
         if not plan.enabled or not plan.awake(now) or s.in_safety_quiet:
             return {}
         changes = plan.volume_changes_until(now)
-        if self._reset_day != now.date():                  # the first check today
-            self._reset_day, self._volume_mark = now.date(), changes
-            wake = datetime.combine(now.date(), plan.wake_sleep(now.date())[0])
+        day = plan.plan_day(now)
+        if self.app.controls.schedule and self.app.controls.schedule.has_fade():
+            self._reset_day, self._volume_mark = day, changes
+            return {}
+        if self._reset_day != day:                         # the first check today
+            self._reset_day, self._volume_mark = day, changes
+            wake = plan.window(day)[0]
             if plan.morning_volume is None or now - wake > timedelta(hours=MORNING_RESET_HOURS):
                 return {}
             target = plan.morning_volume + changes
@@ -393,8 +484,17 @@ class Orchestrator:
             log.warning("Orchestrator couldn't change the volume (%s): %s", value, exc)
             return None
 
-    def message(self, s: Situation, d: Decision) -> str:
-        """The note that wakes the agent: why, which part of the day, and what's playing."""
+    def message(self, s: Situation, d: Decision, styles: list[tuple[datetime, str]] | None = None) -> str:
+        """The note that wakes the agent: why, which part of the day, what's playing and recent styles.
+
+        Args:
+            s: The situation.
+            d: The decision to act on.
+            styles: The day plan's recent ``(when, genre)`` choices (``Memory.day_plan_genres``).
+
+        Returns:
+            The message.
+        """
         plan = s.plan
         upcoming = plan.upcoming(s.now)
         user_chose = (s.user_music_at is not None
@@ -408,8 +508,9 @@ class Orchestrator:
             f"Queue: {s.remaining} track(s) left after the current one." if s.playing and s.remaining is not None
             else ("Queue: playing." if s.playing else "Nothing is playing."),
         ]
-        if user_chose:
+        if user_chose and d.action != "continue_plan":
             lines.append(f"The person chose the current music themselves at {s.user_music_at:%H:%M}.")
+        lines += recent_styles(plan, s.now, d.slot, styles or [])
         return "\n".join(lines)
 
     def status(self) -> dict[str, Any]:

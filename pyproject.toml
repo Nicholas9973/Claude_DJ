@@ -5,15 +5,17 @@ build-backend = "setuptools.build_meta"
 [project]
 name = "claude-music-dj"
 version = "0.6.0"
-description = "Claude agents that pick and play music on Sonos: a DJ (Discord and a local GUI), a taste curator, and a day-plan orchestrator."
+description = "Claude and GPT agents for a Sonos DJ, taste curator and day-plan orchestrator."
 readme = "README.md"
 requires-python = ">=3.11"
 dependencies = [
     "soco>=0.30",
     "claude-agent-sdk>=0.1.73",
+    "jsonschema>=4",
     "discord.py>=2.4",
     "python-dotenv>=1.0",
     "fastapi>=0.115",
+    "pydantic>=2",
     "uvicorn>=0.30",
 ]
 

@@ -20,7 +20,7 @@ async function route() {
   cleanup = null;
   main.replaceChildren();
   main.dataset.page = page.id;
-  document.title = `${page.title} · Claude DJ`;
+  document.title = `${page.title} · Music DJ`;
   for (const a of nav.querySelectorAll("a")) a.classList.toggle("active", a.dataset.page === page.id);
   try {
     // A page may return a function that stops its timers when you leave it.

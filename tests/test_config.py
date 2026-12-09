@@ -21,3 +21,10 @@ def test_config_file_loads():
                                      (time(7, 59), True), (time(8, 0), False), (time(12, 0), False)])
 def test_quiet_hours_cross_midnight(t, quiet):
     assert SafetyConfig().in_quiet_hours(t) is quiet
+
+
+def test_quiet_hours_can_be_turned_off():
+    off = SafetyConfig(quiet_enabled=False)
+    assert off.in_quiet_hours(time(3, 0)) is False
+    assert off.quiet_hours_text() == "off"
+    assert SafetyConfig().quiet_hours_text() == "23:00-08:00"

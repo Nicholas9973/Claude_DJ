@@ -28,7 +28,7 @@ def test_sdk_tool_handlers_return_json_and_errors():
     sdk_tools = {t.name: t for t in build_tools(tools)}
     assert set(sdk_tools) == {"get_context", "play_tracks", "play_playlist", "search_music", "play_item",
                               "playback_control", "set_volume", "get_queue", "record_feedback",
-                              "suggest_playlist"}
+                              "suggest_playlist", "scheduled_requests", "fade_volume"}
     ok = run(sdk_tools["get_context"].handler({}))
     assert json.loads(ok["content"][0]["text"])["in_quiet_hours"] is True
     err = run(sdk_tools["play_tracks"].handler({"tracks": [{"title": "So What", "artist": "Miles Davis"}]}))

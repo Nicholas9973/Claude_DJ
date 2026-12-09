@@ -110,6 +110,9 @@ TUNING: dict[str, Tunable] = {
     "freshness_days": Tunable(14, "Freshness window (days)",
                               "Tracks played twice or more in this many days are listed as 'played often lately' "
                               "(the DJ rests them), and so are artists played a lot.", minimum=1),
+    "rest_track_days": Tunable(4, "Rest a played track (days)",
+                               "A track the DJ queued isn't queued again for this many days, unless you ask "
+                               "for it by name. Enforced in code. 0 turns it off.", minimum=0, maximum=60),
     "overplayed_artist_plays": Tunable(8, "Rest an artist after (plays)",
                                        "An artist played this many times within the freshness window is listed "
                                        "for the DJ to rest for a while.", minimum=2),

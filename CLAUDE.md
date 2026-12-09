@@ -5,7 +5,7 @@ overview; this file holds what a new session needs to work safely and quickly.
 
 ## What this is
 
-A personal project: a Discord bot → Claude agent (Claude Agent SDK) → Sonos
+A personal project: a Discord bot → Claude or GPT agent → Sonos
 speakers, playing from Qobuz. Three agent roles share one `MusicAgent` class:
 the **DJ** (plays music; Discord, GUI Now playing page), the **curator**
 (preferences, listening quizzes, saved playlists, the day plan; GUI Chat page)
@@ -16,7 +16,7 @@ multiple systems, so explain choices briefly and prefer clear code over clever c
 ## Environment
 
 - Windows, PowerShell, Python 3.13, venv at `.venv` (activate with
-  `.\.venv\Scripts\Activate.ps1`). Repo at `C:\dev\Claude_music`.
+  `.\.venv\Scripts\Activate.ps1`). Repo at `C:\dev\GPT_music`.
 - This PC is always on and on the same LAN as the speakers, so you can talk to
   the real speakers from here (`python -m music_agent.cli rooms`).
 - Speakers: **Dining Room** (Sonos Beam), **Morn’** (One SL, note the curly
@@ -27,6 +27,11 @@ multiple systems, so explain choices briefly and prefer clear code over clever c
 - Claude auth: the bundled Claude Code inside `claude-agent-sdk` uses the
   owner's **subscription login** (Agent SDK monthly credit). `ANTHROPIC_API_KEY`
   must stay unset; `agent/session.py::use_subscription_login()` removes it.
+- GPT auth: `agent/codex.py` uses the local Codex app-server and checks for a
+  ChatGPT login. The System page lists account models and saves each role's
+  selection in `agent_models`. `codex` picks the local default, and
+  `codex:<model-id>` picks a specific model. Codex threads have no execution
+  environment and dispatch through the same role-filtered `build_tools` handlers.
 
 ## Commands
 
@@ -84,8 +89,8 @@ tests/                  one file per module; shared fakes/builders in tests/fake
   `allowed_tools` = exactly the role's `ROLE_TOOLS` as `mcp__music__*`. Discord messages
   are untrusted input; no agent may get shell, file or web tools. `tests/test_session.py`
   checks this for every role. A new tool must be added to `ROLE_TOOLS` to be visible.
-- **Safety in code, not prompt:** volume cap (35) and quiet hours (`[safety]` in config.toml, currently 23:59–08:00,
-  mode "block") are enforced in `players/sonos.py`. The agent can't override
+- **Safety in code, not prompt:** volume cap (35) and quiet hours (`[safety]` in config.toml; currently
+  turned off with `quiet_enabled = false`, window 23:59–08:00, mode "block") are enforced in `players/sonos.py`. The agent can't override
   them; only the CLI's `--force` can.
 - **Secrets and personal data stay out of git:** `.env` (Discord token and IDs),
   `config.local.toml` (town etc., overrides `config.toml`), `data/` (music.db,
@@ -183,7 +188,8 @@ tests/                  one file per module; shared fakes/builders in tests/fake
 - **Models per role:** `[agent] model` (DJ, sonnet), `curator_model` (opus) and
   `orchestrator_model` (sonnet); the System page's choice (`agent_models` table) wins;
   `dj-chat --model` wins over both.
-  `session.model_for(app, role)` resolves it; a change applies via `set_model` on the next request.
+  `session.model_for(app, role)` resolves it. Claude model changes use `set_model`.
+  Changing provider or GPT model opens a new backend session on the next request.
 - **Orchestrator (2026-10-14):** code decides *when* (`orchestrator.decide`: nothing playing,
   ≤2 tracks left, a new slot unless the person's own music is < `respect_requests_minutes`
   old), Claude decides *what*. Each run starts fresh conversations ("orchestrator" and

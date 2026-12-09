@@ -26,8 +26,11 @@ TOOL_PREFIX = f"mcp__{SERVER}__"  # how Claude Code names tools from this server
 
 ROOMS = {"type": "array", "items": {"type": "string"},
          "description": "Room names to play in. Omit to use the default (all speakers)."}
-MODE = {"type": "string", "enum": ["replace", "append", "next"],
-        "description": "replace = new queue and start now (default); append = add to end; next = play after the current track."}
+MODE = {"type": "string", "enum": ["replace", "append", "next", "replace_upcoming"],
+        "description": "replace starts now, append adds to the end, next inserts after this track, "
+                       "replace_upcoming finishes this track then plays only the new selection."}
+AT = {"type": "string", "description": "For a future request only: full local ISO date and time "
+      "from get_context, e.g. 2026-12-10T16:00. Omit for immediate playback."}
 
 TRACKS = {"type": "array", "maxItems": 50, "items": {
     "type": "object", "required": ["title", "artist"], "properties": {
@@ -45,6 +48,9 @@ CONTEXT = {"type": "string", "description": "when it applies, in a few words, e.
 GENRE = {"type": "string",
          "description": "the one genre (or tight style family) you chose for this set, e.g. 'bossa nova' or "
                         "'70s soul'; get_context shows it as current_genre for the next hour"}
+ASKED_FOR = {"type": "boolean",
+             "description": "true only when the person named these exact songs; then they play even if they "
+                            "were played lately. Leave it out when you chose the songs."}
 FOR_OTHERS = {"type": "boolean",
               "description": "true when the music is for other people (guests, a party, kids, someone else's "
                              "request), so it doesn't train the owner's taste profile."}
@@ -52,7 +58,8 @@ FOR_OTHERS = {"type": "boolean",
 # Which tools each agent gets. Anything not listed is invisible to that agent.
 ROLE_TOOLS = {
     "dj": ("get_context", "play_tracks", "play_playlist", "search_music", "play_item",
-           "playback_control", "set_volume", "get_queue", "record_feedback", "suggest_playlist"),
+           "playback_control", "scheduled_requests", "set_volume", "fade_volume", "get_queue", "record_feedback",
+           "suggest_playlist"),
     "curator": ("get_context", "get_taste", "get_listening_history",
                 "add_preference", "update_preference", "remove_preference",
                 "add_finding", "record_quiz_answer", "confirm_finding", "update_finding", "look_up_tracks",
@@ -81,7 +88,8 @@ DAY_PLAN = {"type": "object", "properties": {
     "enabled": {"type": "boolean", "description": "the orchestrator runs only when true"},
     "wake": {"type": "string", "description": "weekday wake-up, HH:MM"},
     "sleep": {"type": "string", "description": "weekday bedtime, HH:MM: no music is started after it, and the "
-                                              "orchestrator's own music fades out"},
+                                              "orchestrator's own music fades out; earlier than wake means "
+                                              "after midnight (e.g. '01:00')"},
     "weekend_wake": {"type": "string"},
     "weekend_sleep": {"type": "string"},
     "check_every_minutes": {"type": "integer", "minimum": 1, "maximum": 60},
@@ -139,21 +147,23 @@ def _music_tools(mt: MusicTools) -> list[SdkMcpTool]:
 
         tool("play_tracks",
              "Look up specific songs in the catalogue and queue the ones found, in the given order. "
-             "Returns what was queued, total duration, and which songs were not found.",
+             "Returns what was queued, total duration, which songs were not found, and which were "
+             "left out because they were played in the last few days (resting).",
              _schema({"tracks": TRACKS, "mode": MODE, "rooms": ROOMS, "for_others": FOR_OTHERS,
-                      "genre": GENRE}, ["tracks"]))(
+                      "genre": GENRE, "asked_for": ASKED_FOR, "at": AT}, ["tracks"]))(
             _wrap(lambda a: mt.play_tracks(a["tracks"], a.get("mode", "replace"), _rooms(a),
-                                           bool(a.get("for_others", False)), a.get("genre")))),
+                                           bool(a.get("for_others", False)), a.get("genre"),
+                                           bool(a.get("asked_for", False)), a.get("at")))),
 
         tool("play_playlist",
              "Play one of the saved playlists listed in get_context (saved_playlists) by name. Fast: "
              "its tracks are already known, so nothing needs searching.",
              _schema({"name": {"type": "string"}, "mode": MODE, "rooms": ROOMS,
-                      "shuffle": {"type": "boolean", "description": "Play in random order."},
+                      "at": AT, "shuffle": {"type": "boolean", "description": "Play in random order."},
                       "for_others": FOR_OTHERS, "genre": GENRE}, ["name"]))(
             _wrap(lambda a: mt.play_playlist(a["name"], a.get("mode", "replace"), _rooms(a),
                                              bool(a.get("shuffle", False)), bool(a.get("for_others", False)),
-                                             a.get("genre")))),
+                                             a.get("genre"), a.get("at")))),
 
         tool("search_music",
              "Search the catalogue. Use to discover albums/playlists/artists; returns refs for play_item.",
@@ -165,14 +175,22 @@ def _music_tools(mt: MusicTools) -> list[SdkMcpTool]:
 
         tool("play_item",
              "Play a single search result (e.g. a whole album or playlist) by its ref from search_music.",
-             _schema({"ref": {"type": "string"}, "mode": MODE, "rooms": ROOMS, "for_others": FOR_OTHERS,
+             _schema({"ref": {"type": "string"}, "mode": MODE, "rooms": ROOMS, "for_others": FOR_OTHERS, "at": AT,
                       "genre": GENRE}, ["ref"]))(
             _wrap(lambda a: mt.play_item(a["ref"], a.get("mode", "replace"), _rooms(a),
-                                         bool(a.get("for_others", False)), a.get("genre")))),
+                                         bool(a.get("for_others", False)), a.get("genre"), a.get("at")))),
 
-        tool("playback_control", "Pause, resume, skip to the next track, or stop.",
-             _schema({"action": {"type": "string", "enum": ["pause", "resume", "skip", "stop"]}}, ["action"]))(
-            _wrap(lambda a: mt.playback_control(a["action"]))),
+        tool("playback_control", "Control playback. stop_after_track lets the song finish and clears the upcoming "
+             "queue. continue_day_plan releases the stop and asks the orchestrator to choose music. "
+             "For a clock-time pause, resume or stop, supply at. To pause now for a duration, supply minutes.",
+             _schema({"action": {"type": "string", "enum": ["pause", "resume", "skip", "stop", "stop_after_track",
+                                                             "continue_day_plan"]}, "at": AT,
+                      "minutes": {"type": "integer", "minimum": 1}}, ["action"]))(
+            _wrap(lambda a: mt.playback_control(a["action"], a.get("at"), a.get("minutes")))),
+
+        tool("scheduled_requests", "List pending timed requests and recent outcomes, or cancel a pending ID.",
+             _schema({"cancel_id": {"type": "integer", "minimum": 1}}))(
+            _wrap(lambda a: mt.scheduled_requests(a.get("cancel_id")))),
 
         tool("set_volume",
              "Set the volume: an absolute level (0-100) or a relative change. Without room it moves the whole "
@@ -181,6 +199,13 @@ def _music_tools(mt: MusicTools) -> list[SdkMcpTool]:
                       "change": {"type": "integer", "minimum": -50, "maximum": 50},
                       "room": {"type": "string", "description": "only this room; omit for the whole group"}}))(
             _wrap(lambda a: mt.set_volume(a.get("level"), a.get("change"), a.get("room")))),
+
+        tool("fade_volume", "Gradually change the active group's volume over a duration. "
+             "Set start_level only when the listener specifies it. Returns one cancellable request ID.",
+             _schema({"target_level": {"type": "integer", "minimum": 0, "maximum": 100},
+                      "minutes": {"type": "integer", "minimum": 1},
+                      "start_level": {"type": "integer", "minimum": 0, "maximum": 100}}, ["target_level", "minutes"]))(
+            _wrap(lambda a: mt.fade_volume(a["target_level"], a["minutes"], a.get("start_level")))),
 
         tool("get_queue", "List the upcoming queue.",
              _schema({"limit": {"type": "integer", "minimum": 1, "maximum": 100}}))(

@@ -1,4 +1,4 @@
-"""The Claude agent: SDK options, one conversation session, and the per-request log.
+"""Claude and Codex conversations with role-specific tools and a shared request log.
 
 Security model: the agent gets NO built-in Claude Code tools (no shell, no
 files, no web). It can only call the music tools from ``server.py``, and every
@@ -15,7 +15,6 @@ import json
 import logging
 import os
 from collections.abc import AsyncIterator
-from dataclasses import dataclass, field
 from datetime import datetime
 from typing import Any
 
@@ -30,13 +29,15 @@ from claude_agent_sdk import (
     UserMessage,
 )
 
+from music_agent.agent.codex import CodexSession
 from music_agent.agent.curator_tools import CuratorTools
 from music_agent.agent.dayplan_tools import AskDJ, DayPlanTools
+from music_agent.agent.events import Event, Turn
 from music_agent.agent.prompt import build_system_prompt
-from music_agent.agent.server import ROLE_TOOLS, SERVER, TOOL_PREFIX, build_server
+from music_agent.agent.server import ROLE_TOOLS, SERVER, TOOL_PREFIX, build_server, build_tools
 from music_agent.agent.tools import MusicTools
 from music_agent.app import App, build
-from music_agent.config import PROJECT_ROOT
+from music_agent.config import PROJECT_ROOT, is_codex_model
 
 log = logging.getLogger(__name__)
 WORKDIR = PROJECT_ROOT / "data"  # the agent has no file tools; this just keeps it out of the repo
@@ -53,7 +54,7 @@ def use_subscription_login() -> None:
 
 
 def model_for(app: App, role: str) -> str:
-    """The Claude model an agent role uses: the System page's choice, else config.toml.
+    """The model an agent role uses: the System page's choice, else config.toml.
 
     Args:
         app: Wired-up parts (config and memory).
@@ -63,44 +64,8 @@ def model_for(app: App, role: str) -> str:
     return chosen or app.config.agent.model_for(role)
 
 
-@dataclass
-class Event:
-    """Something that happened while the agent handled a request.
-
-    Attributes:
-        kind: ``"tool_call"``, ``"tool_result"``, ``"text"`` or ``"done"``.
-        name: Tool name, for ``"tool_call"``.
-        data: Tool input (dict), result text, reply text, or the ``Turn`` when done.
-        is_error: The tool call or the whole request failed.
-    """
-
-    kind: str
-    name: str = ""
-    data: Any = None
-    is_error: bool = False
-
-
-@dataclass
-class Turn:
-    """Record of one request, written to ``agent.jsonl``.
-
-    Attributes:
-        prompt: What the person asked.
-        tool_calls: ``{"tool", "input", "results"}`` for each call, in order.
-        reply: Everything Claude said.
-        result: The SDK's final message (turns, timing, usage).
-        cost_usd: Credit used by this request only (the SDK reports a running total).
-    """
-
-    prompt: str
-    tool_calls: list[dict] = field(default_factory=list)
-    reply: str = ""
-    result: ResultMessage | None = None
-    cost_usd: float | None = None
-
-
 class MusicAgent:
-    """One conversation with Claude. Keep it open for follow-ups ("more like that").
+    """One conversation with the selected provider. Keep it open for follow-ups.
 
     Args:
         app: Wired-up parts; defaults to ``app.build()``.
@@ -122,7 +87,7 @@ class MusicAgent:
         self.config = self.app.config
         self.tools = MusicTools(self.config, self.app.player, self.app.provider,
                                 memory=self.app.memory, weather=self.app.weather,
-                                watcher=self.app.watcher, playlists=self.app.playlists)
+                                watcher=self.app.watcher, playlists=self.app.playlists, controls=self.app.controls)
         self.tools.source = role
         self.curator = CuratorTools(self.tools, self.app.trackinfo) if role == "curator" else None
         self.day = (DayPlanTools(self.tools, self.app.day_plan_path, ask_dj)
@@ -131,6 +96,7 @@ class MusicAgent:
         self._model_override = model
         self._model = ""                     # the model the open conversation uses
         self._client: ClaudeSDKClient | None = None
+        self._codex: CodexSession | None = None
         self._session_cost = 0.0
         self.log_path = PROJECT_ROOT / self.config.agent.log_dir / "agent.jsonl"
 
@@ -139,16 +105,19 @@ class MusicAgent:
         """The model for the next request (a change on the System page applies right away)."""
         return self._model_override or model_for(self.app, self.role)
 
-    def options(self) -> ClaudeAgentOptions:
-        """Build the locked-down SDK options (checked by ``tests/test_session.py``)."""
-        server, allowed = build_server(self.tools, self.curator, self.role, self.day)
+    def _system_prompt(self) -> str:
         try:
             rooms = self.app.player.rooms()
         except Exception:
             rooms = []
+        return build_system_prompt(self.config, rooms, self.role)
+
+    def options(self, model: str | None = None) -> ClaudeAgentOptions:
+        """Build the locked-down Claude SDK options for this role."""
+        server, allowed = build_server(self.tools, self.curator, self.role, self.day)
         return ClaudeAgentOptions(
-            system_prompt=build_system_prompt(self.config, rooms, self.role),
-            model=self.model,
+            system_prompt=self._system_prompt(),
+            model=model or self.model,
             mcp_servers={SERVER: server},
             tools=[],                                   # no built-in tools at all
             allowed_tools=allowed,
@@ -159,21 +128,43 @@ class MusicAgent:
         )
 
     async def start(self) -> None:
-        """Connect to Claude Code and start a new conversation."""
+        """Start the role's currently selected provider."""
+        await self._connect(self.model)
+
+    async def _connect(self, selection: str) -> None:
+        await self.close()
+        self._model = selection
+        if is_codex_model(selection):
+            tools = build_tools(self.tools, self.curator, self.role, self.day)
+            self._codex = CodexSession(tools, self.config.agent.max_turns)
+            try:
+                await self._codex.start(selection, self._system_prompt())
+            except BaseException:
+                await self.close()
+                raise
+            return
         if self.config.agent.require_subscription:
             use_subscription_login()
         WORKDIR.mkdir(parents=True, exist_ok=True)
-        options = self.options()
-        self._model = options.model
+        options = self.options(selection)
         self._client = ClaudeSDKClient(options=options)
         self._session_cost = 0.0
-        await self._client.connect()
+        try:
+            await self._client.connect()
+        except BaseException:
+            await self.close()
+            raise
 
     async def close(self) -> None:
         """Disconnect, if connected."""
         if self._client:
-            await self._client.disconnect()
+            client = self._client
             self._client = None
+            await client.disconnect()
+        if self._codex:
+            codex = self._codex
+            self._codex = None
+            await codex.close()
 
     async def reset(self) -> None:
         """Forget the conversation and start a fresh one (memory is kept)."""
@@ -190,50 +181,69 @@ class MusicAgent:
             Tool calls, tool results and reply text as they happen, then one
             ``"done"`` event whose data is the ``Turn``.
         """
-        if self._client is None:
-            await self.start()
-        elif (wanted := self.model) != self._model:     # chosen on the System page mid-conversation
+        wanted = self.model
+        if self._model != wanted and self._client and not is_codex_model(wanted):
             await self._client.set_model(wanted)
             self._model = wanted
+        elif self._model != wanted or (self._client is None and self._codex is None):
+            await self._connect(wanted)
         turn = Turn(prompt=text)
         if self.memory:
-            self.tools.request_id = self.memory.start_request(text, self._model, agent=self.role)
+            self.tools.request_id = self.memory.start_request(text, self._active_model(), agent=self.role)
+        events = self._codex.ask(text) if self._codex else self._ask_claude(text)
+        try:
+            async for event in events:
+                if event.kind == "tool_call":
+                    turn.tool_calls.append({"tool": event.name, "input": event.data})
+                elif event.kind == "tool_result" and turn.tool_calls:
+                    turn.tool_calls[-1].setdefault("results", []).append(
+                        {"error": event.is_error, "output": event.data[:2000]})
+                elif event.kind == "text":
+                    turn.reply += event.data
+                elif event.kind == "done":
+                    turn.result = event.data
+                    if isinstance(turn.result, ResultMessage) and turn.result.total_cost_usd is not None:
+                        turn.cost_usd = max(0.0, turn.result.total_cost_usd - self._session_cost)
+                        self._session_cost = turn.result.total_cost_usd
+                    self._finish(turn)
+                    yield Event("done", data=turn, is_error=event.is_error)
+                    return
+                yield event
+        except Exception as exc:
+            self._finish(turn, error=str(exc))
+            await self.close()
+            raise
+
+    def _active_model(self) -> str:
+        return self._codex.model if self._codex else self._model
+
+    async def _ask_claude(self, text: str) -> AsyncIterator[Event]:
         await self._client.query(text)
         async for msg in self._client.receive_response():
             if isinstance(msg, AssistantMessage):
                 for block in msg.content:
                     if isinstance(block, ToolUseBlock):
                         name = block.name.removeprefix(TOOL_PREFIX)
-                        turn.tool_calls.append({"tool": name, "input": block.input})
                         yield Event("tool_call", name, block.input)
                     elif isinstance(block, TextBlock) and block.text.strip():
-                        turn.reply += block.text
                         yield Event("text", data=block.text)
             elif isinstance(msg, UserMessage) and isinstance(msg.content, list):
                 for block in msg.content:
                     if isinstance(block, ToolResultBlock):
-                        text = _result_text(block.content)
-                        if turn.tool_calls:
-                            turn.tool_calls[-1].setdefault("results", []).append(
-                                {"error": bool(block.is_error), "output": text[:2000]})
-                        yield Event("tool_result", data=text, is_error=bool(block.is_error))
+                        yield Event("tool_result", data=_result_text(block.content), is_error=bool(block.is_error))
             elif isinstance(msg, ResultMessage):
-                turn.result = msg
-                if msg.total_cost_usd is not None:
-                    turn.cost_usd = max(0.0, msg.total_cost_usd - self._session_cost)
-                    self._session_cost = msg.total_cost_usd
-                self._write_log(turn)
-                if self.memory and self.tools.request_id:
-                    self.memory.finish_request(self.tools.request_id, turn.reply, turn.cost_usd)
-                yield Event("done", data=turn, is_error=msg.is_error)
+                yield Event("done", data=msg, is_error=msg.is_error)
 
-    def _write_log(self, turn: Turn) -> None:
-        """Append one JSON line describing the request to ``agent.jsonl``."""
+    def _finish(self, turn: Turn, error: str | None = None) -> None:
+        """Record a completed or failed request in memory and the JSONL log."""
+        if self.memory and self.tools.request_id:
+            self.memory.finish_request(self.tools.request_id, turn.reply or error or "", turn.cost_usd)
         r = turn.result
         entry = {
             "time": datetime.now().isoformat(timespec="seconds"),
             "agent": self.role,
-            "model": self._model,
+            "provider": "codex" if self._codex else "claude",
+            "model": self._active_model(),
             "prompt": turn.prompt,
             "tool_calls": turn.tool_calls,
             "reply": turn.reply,
@@ -241,7 +251,7 @@ class MusicAgent:
             "duration_s": round(r.duration_ms / 1000, 1) if r else None,
             "cost_usd_equivalent": round(turn.cost_usd, 4) if turn.cost_usd is not None else None,
             "usage": r.usage if r else None,
-            "error": r.is_error if r else None,
+            "error": error or (r.is_error if r else None),
         }
         try:
             self.log_path.parent.mkdir(parents=True, exist_ok=True)

@@ -1,7 +1,7 @@
 // Health of the moving parts: Discord bot (start/stop), each agent's model, safety limits, and the live log.
 
 import { api } from "../api.js";
-import { attempt, every, h, icon } from "../ui.js";
+import { attempt, every, h } from "../ui.js";
 
 const ROLE_LABELS = { dj: "DJ", curator: "Curator", orchestrator: "Orchestrator" };
 
@@ -16,6 +16,8 @@ export default {
 
   async mount(el) {
     const cards = h("div", { class: "grid" });
+    let catalog = { models: [], status: "Checking the local Codex login…" };
+    let saving = false;
     const log = h("pre", { class: "log" }, "Loading…");
     el.append(
       h("div", { class: "page-head" },
@@ -24,10 +26,10 @@ export default {
       cards,
       h("div", { class: "card", style: { marginTop: "16px" } }, h("h2", {}, "Log"), log));
 
-    async function loadStatus() {
+    async function loadStatus(force = false) {
       const s = await api("/status").catch(() => null);
       if (!s) return;
-      if (document.activeElement?.tagName === "SELECT" && cards.contains(document.activeElement)) return; // mid-choice
+      if (saving || (!force && document.activeElement?.tagName === "SELECT" && cards.contains(document.activeElement))) return;
       const bot = s.bot;
       const running = bot.state === "online" || bot.state === "connecting";
       cards.replaceChildren(
@@ -38,7 +40,7 @@ export default {
           running
             ? h("button", { class: "btn danger", onclick: () => botAction("stop") }, "Stop bot")
             : h("button", { class: "btn primary", onclick: () => botAction("start") }, "Start bot")),
-        agentCard(s.agent, setModel),
+        agentCard(s.agent, catalog, setModel),
         kvCard("Safety (enforced in code)", {
           "Max volume": s.safety.max_volume,
           "Volume cap now": s.safety.volume_cap_now,
@@ -54,8 +56,15 @@ export default {
     }
 
     async function setModel(role, model) {
-      await attempt(() => api(`/agents/${role}/model`, { method: "PUT", body: { model: model || null } }));
-      loadStatus();
+      saving = true;
+      for (const select of cards.querySelectorAll("select")) select.disabled = true;
+      try {
+        await attempt(() => api(`/agents/${role}/model`, { method: "PUT", body: { model: model || null } }));
+      } finally {
+        saving = false;
+        for (const select of cards.querySelectorAll("select")) select.disabled = false;
+        await loadStatus(true);
+      }
     }
 
     async function botAction(action) {
@@ -73,23 +82,39 @@ export default {
 
     const stopStatus = every(5000, loadStatus);
     const stopLog = every(5000, loadLog);
+    api("/agents/codex/models").then(({ models, error }) => {
+      catalog = { models, status: error || "Codex is signed in with ChatGPT." };
+      loadStatus();
+    }).catch((err) => { catalog = { models: [], status: err.message }; loadStatus(); });
     return () => { stopStatus(); stopLog(); };
   },
 };
 
 // Each agent's model as a dropdown; "Default" means the one in config.toml. Applies from the next request.
-function agentCard(agent, setModel) {
-  const pairs = Object.entries(agent.models).flatMap(([role, m]) => {
+function modelLabel(model) {
+  if (model === "codex") return "GPT · Codex default";
+  if (model.startsWith("codex:")) return model.slice(6);
+  return `Claude · ${model}`;
+}
+
+function agentCard(agent, catalog, setModel) {
+  const pickers = Object.entries(agent.models).map(([role, m]) => {
+    const gpt = [{ value: "codex", label: "Codex default" }, ...catalog.models];
+    if (m.chosen && m.model.startsWith("codex:") && !gpt.some((c) => c.value === m.model)) {
+      gpt.push({ value: m.model, label: modelLabel(m.model) });
+    }
     const select = h("select", { class: "input", "aria-label": `${ROLE_LABELS[role] || role} model`,
                                  onchange: (e) => setModel(role, e.target.value) },
-      h("option", { value: "" }, `Default (${m.default})`),
-      agent.choices.map((c) => h("option", { value: c }, c)));
+      h("option", { value: "" }, `Configured default (${modelLabel(m.default)})`),
+      h("optgroup", { label: "Claude" }, agent.choices.map((c) => h("option", { value: c }, modelLabel(c)))),
+      h("optgroup", { label: "GPT · ChatGPT subscription" }, gpt.map((c) => h("option", { value: c.value }, `GPT · ${c.label}`))));
     select.value = m.chosen ? m.model : "";
-    return [h("dt", {}, `${ROLE_LABELS[role] || role} model`), h("dd", {}, select)];
+    return h("label", { class: "agent-picker" }, ROLE_LABELS[role] || role, select);
   });
   return h("div", { class: "card" }, h("h2", {}, "Agents"),
-    h("dl", { class: "kv" }, pairs, h("dt", {}, "Music service"), h("dd", {}, agent.service)),
-    h("p", { class: "muted" }, "A new model applies from each conversation's next request."));
+    pickers, h("dl", { class: "kv" }, h("dt", {}, "Music service"), h("dd", {}, agent.service)),
+    h("p", { class: "muted" }, catalog.status),
+    h("p", { class: "muted" }, "Changes apply on the next request. Switching providers or GPT models starts a fresh conversation with your saved taste and playlists."));
 }
 
 function kvCard(title, pairs) {

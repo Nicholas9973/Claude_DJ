@@ -44,9 +44,10 @@ from datetime import datetime, timedelta
 from pathlib import Path
 from typing import Any
 
+from music_agent.config import check_agent_model
 from music_agent.learning.database import Database
 from music_agent.learning.scoring import TUNING, Entry, Scores, check_tuning, fade, track_key
-from music_agent.models import PARTS_OF_DAY, MediaItem, part_of_day
+from music_agent.models import PARTS_OF_DAY, MediaItem, QueueSelection, part_of_day
 from music_agent.text import core_title, norm
 
 log = logging.getLogger(__name__)
@@ -59,6 +60,10 @@ CREATE TABLE IF NOT EXISTS requests (
 CREATE TABLE IF NOT EXISTS plays (            -- tracks the agents (or the GUI) queued
     id INTEGER PRIMARY KEY, ts TEXT NOT NULL, request_id INTEGER, ref TEXT,
     title TEXT, artist TEXT, album TEXT, part_of_day TEXT, weekday TEXT
+);
+CREATE TABLE IF NOT EXISTS day_plan_queue (
+    id INTEGER PRIMARY KEY, coordinator TEXT NOT NULL UNIQUE, version INTEGER NOT NULL,
+    first_track INTEGER NOT NULL, last_track INTEGER NOT NULL
 );
 CREATE TABLE IF NOT EXISTS listens (          -- what the watcher saw happen
     id INTEGER PRIMARY KEY, ts TEXT NOT NULL, title TEXT, artist TEXT,
@@ -113,10 +118,10 @@ CREATE TABLE IF NOT EXISTS finding_evidence ( -- the samples behind a finding, a
     popularity TEXT CHECK (popularity IN ('hit', 'well known', 'known', 'deep cut')),   -- when known
     note TEXT
 );
-CREATE TABLE IF NOT EXISTS agent_models (     -- the Claude model chosen for each agent on the System page
+CREATE TABLE IF NOT EXISTS agent_models (     -- the model chosen for each agent on the System page
     id INTEGER PRIMARY KEY, ts TEXT NOT NULL,
     role TEXT NOT NULL UNIQUE CHECK (role IN ('dj', 'curator', 'orchestrator')),
-    model TEXT NOT NULL CHECK (model IN ('haiku', 'sonnet', 'opus'))
+    model TEXT NOT NULL CHECK (length(model) > 0)
 );
 CREATE TABLE IF NOT EXISTS quiet_requests (   -- you stopped or paused the music: the orchestrator stays quiet a while
     id INTEGER PRIMARY KEY, ts TEXT NOT NULL,
@@ -138,7 +143,6 @@ ADJUSTMENT_KINDS = ("artist", "track")
 NOTE_AUTHORS = ("curator", "you", "dj")
 DAY_PLAN_PREFIX = "[Day plan]"        # how the orchestrator's requests to the DJ start
 AGENT_ROLES = ("dj", "curator", "orchestrator")
-AGENT_MODELS = ("haiku", "sonnet", "opus")   # the choices on the System page (config.toml takes any model id)
 AUDIENCES = ("me", "others")          # who music was played for; "others" doesn't train the taste
 FREQUENCIES = ("regular", "sometimes", "rarely", "on_request")   # how often a love should come up
 FREQUENCY_WORDS = {                   # how the profile words it for Claude (wording matters: see CLAUDE.md)
@@ -182,6 +186,7 @@ class Memory:
         if self.db.widen_check("notebook", "('curator', 'you')", "('curator', 'you', 'dj')"):
             log.info("Notebook table updated to allow notes by the DJ.")
         self.db.widen_check("agent_models", "('dj', 'curator')", "('dj', 'curator', 'orchestrator')")
+        self.db.widen_check("agent_models", "model IN ('haiku', 'sonnet', 'opus')", "length(model) > 0")
         self.db.ensure_column("plays", "source", "TEXT")     # "dj", "curator" or "gui"
         audience = "TEXT CHECK (audience IN ('me', 'others'))"
         self.db.ensure_column("plays", "audience", audience)
@@ -202,6 +207,7 @@ class Memory:
         self.db.add_check("adjustments", lambda r: _check_adjustment(r["kind"], r["subject"], r["delta"],
                                                                       r["ignore_before"]))
         self.db.add_check("taste_settings", lambda r: check_tuning(r["key"], r["value"]))
+        self.db.add_check("agent_models", lambda r: check_agent_model(r["model"]))
         self.db.add_check("notebook", lambda r: _check_note(r["author"], r["text"]))
         self.db.add_check("findings", self._check_finding_row)
         self.db.add_check("quiet_requests", lambda r: _check_time(r["ended"], "ended"))
@@ -750,7 +756,7 @@ class Memory:
 
         Args:
             role: One of ``AGENT_ROLES``.
-            model: One of ``AGENT_MODELS``, or None for the config default.
+            model: A Claude alias, a Codex selection, or None for the config default.
 
         Raises:
             ValueError: Unknown role or model.
@@ -760,20 +766,24 @@ class Memory:
         if model is None:
             self.db.execute("DELETE FROM agent_models WHERE role = ?", (role,))
             return
-        if model not in AGENT_MODELS:
-            raise ValueError(f"model must be one of {', '.join(AGENT_MODELS)}")
+        check_agent_model(model)
         self.db.execute("INSERT INTO agent_models (ts, role, model) VALUES (?, ?, ?) "
                         "ON CONFLICT(role) DO UPDATE SET model = excluded.model, ts = excluded.ts",
                         (self._stamp()["ts"], role, model))
 
     # ------------------------------------------------------------ quiet after a stop (orchestrator)
-    def start_quiet(self, source: str | None = None) -> None:
+    def start_quiet(self, source: str | None = None) -> int:
         """You stopped or paused the music: the orchestrator leaves it off for a while.
 
         Args:
             source: Where it was stopped: ``"dj"``, ``"gui"``, ``"speakers"``...
         """
-        self._insert("quiet_requests", {"ts": self._stamp()["ts"], "source": source})
+        return self._insert("quiet_requests", {"ts": self._stamp()["ts"], "source": source})
+
+    def current_quiet_id(self) -> int | None:
+        """Identify the active pause even if two transport commands arrive in one second."""
+        rows = self._query("SELECT id FROM quiet_requests WHERE ended IS NULL ORDER BY id DESC LIMIT 1")
+        return rows[0]["id"] if rows else None
 
     def end_quiet(self) -> bool:
         """You started music again: the orchestrator may carry on.
@@ -786,9 +796,14 @@ class Memory:
 
     def quiet_since(self) -> datetime | None:
         """When the latest quiet period began, if it hasn't been ended (unreadable times are ignored)."""
-        for r in self._query("SELECT ts FROM quiet_requests WHERE ended IS NULL ORDER BY ts DESC, id DESC LIMIT 1"):
+        active = self.active_quiet()
+        return active[0] if active else None
+
+    def active_quiet(self) -> tuple[datetime, str | None] | None:
+        """Return the start and source of the most recent active stop request."""
+        for r in self._query("SELECT ts,source FROM quiet_requests WHERE ended IS NULL ORDER BY ts DESC, id DESC LIMIT 1"):
             try:
-                return datetime.fromisoformat(r["ts"])
+                return datetime.fromisoformat(r["ts"]), r["source"]
             except ValueError:
                 return None
         return None
@@ -807,9 +822,58 @@ class Memory:
                         "from": r["source"] or "?"})
         return out
 
-    def last_play(self) -> dict[str, Any] | None:
+    def played_since(self, days: float) -> set[tuple[str, str]]:
+        """Tracks queued in the last ``days`` days (quiz samples aside), as ``(core title, artist)`` keys.
+
+        Args:
+            days: How far back to look.
+
+        Returns:
+            Loose keys (``core_title``, ``norm``), so a remaster or live
+            version counts as the same song.
+        """
+        since = (self._now() - timedelta(days=days)).isoformat(timespec="seconds")
+        return {(core_title(r["title"]), norm(r["artist"])) for r in self._query(
+            "SELECT DISTINCT title, artist FROM plays WHERE ts >= ? AND COALESCE(source, '') != 'curator'",
+            (since,))}
+
+    def day_plan_genres(self, days: float) -> list[tuple[datetime, str]]:
+        """The genres the DJ chose for the day plan's requests lately, oldest first.
+
+        Args:
+            days: How far back to look.
+
+        Returns:
+            ``(when, genre)`` pairs.
+        """
+        since = (self._now() - timedelta(days=days)).isoformat(timespec="seconds")
+        out = []
+        for r in self._query("SELECT ts, genre FROM requests WHERE ts >= ? AND prompt LIKE ? "
+                             "AND genre IS NOT NULL AND genre != '' ORDER BY ts", (since, DAY_PLAN_PREFIX + "%")):
+            try:
+                out.append((datetime.fromisoformat(r["ts"]), r["genre"]))
+            except (TypeError, ValueError):
+                continue                    # a bad timestamp typed in the GUI: leave it out
+        return out
+
+    def remember_plan_selection(self, selection: QueueSelection) -> None:
+        """Keep the new automatic block and any adjoining automatic tracks that stayed ahead of it."""
+        self.db.execute(
+            "INSERT INTO day_plan_queue(coordinator, version, first_track, last_track) VALUES(?,?,?,?) "
+            "ON CONFLICT(coordinator) DO UPDATE SET version=excluded.version, last_track=excluded.last_track, "
+            "first_track=CASE WHEN version=? AND first_track < excluded.first_track "
+            "AND last_track >= excluded.first_track-1 THEN first_track ELSE excluded.first_track END",
+            (selection.coordinator, selection.version, selection.first, selection.last, selection.before_version))
+
+    def is_plan_track(self, coordinator: str, version: int, position: int) -> bool:
+        """Only a known position in the same version of the same queue belongs to the day plan."""
+        return bool(self._query("SELECT 1 FROM day_plan_queue WHERE coordinator=? AND version=? "
+                                "AND ? BETWEEN first_track AND last_track", (coordinator, version, position)))
+
+    def last_play(self, *, manual_only: bool = False) -> dict[str, Any] | None:
         """The latest queued track: ``{"ts", "source", "title", "artist"}``, or None."""
-        rows = self._query("SELECT ts, source, title, artist FROM plays ORDER BY ts DESC, id DESC LIMIT 1")
+        where = " WHERE COALESCE(source, '') != 'auto'" if manual_only else ""
+        rows = self._query(f"SELECT ts, source, title, artist FROM plays{where} ORDER BY ts DESC, id DESC LIMIT 1")
         return dict(rows[0]) if rows else None
 
     def recent_requests(self, agent: str, limit: int = 15) -> list[dict[str, Any]]:

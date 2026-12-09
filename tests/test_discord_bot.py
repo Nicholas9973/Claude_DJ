@@ -90,7 +90,8 @@ def make_bot(script=queue_script, channel=CHANNEL, **discord_cfg):
         setattr(app.config.discord, k, v)
     tools = MusicTools(app.config, player, provider, now_fn=DAY, memory=memory)
     agent = ScriptedAgent(tools, script)
-    bot = MusicBot(BotSettings("token", {ME}, channel), app=app, agent=agent)
+    bot = MusicBot(BotSettings("token", {ME}, channel), app=app, agent=agent,
+                   agent_factory=lambda app: ScriptedAgent(tools, script))
     bot._connection.user = SimpleNamespace(id=42)  # the bot's own user
     return bot, agent, house, memory
 
@@ -147,7 +148,7 @@ def test_request_reply_footer_and_reactions():
     reply = msg.replies[0]
     assert reply.content.startswith("Queued an upbeat set.")
     assert reply.content.endswith("-# 13 tracks · 52 min · 0s · ~$0.08 credit")
-    assert reply.reactions == ["👍", "👎", "⏭️"] and reply.id in bot._music_messages
+    assert reply.reactions == ["👍", "👎", "⏭️", "📅"] and reply.id in bot._music_messages
 
 
 def test_no_reactions_when_nothing_started():
@@ -170,15 +171,27 @@ def test_conversation_resets_after_max_turns():
     bot, agent, _, _ = make_bot(max_turns_per_conversation=2)
     for i in range(3):
         run(bot.on_message(FakeMessage(f"request {i}")))
-    assert agent.resets == 1 and bot._turns == 1
+    assert agent.resets == 1 and bot._chats[None].turns == 1
 
 
 def test_conversation_resets_after_idle():
     bot, agent, _, _ = make_bot(idle_reset_minutes=60)
     run(bot.on_message(FakeMessage("first")))
-    bot._last_request -= 61 * 60
+    bot._chats[None].last_request -= 61 * 60
     run(bot.on_message(FakeMessage("second")))
     assert agent.resets == 1
+
+
+def test_channel_and_each_allowed_dm_keep_their_own_conversation():
+    bot, agent, _, _ = make_bot()
+    bot.settings.allowed_user_ids.add(STRANGER)
+    for msg in (FakeMessage("our channel"), FakeMessage("my first DM", dm=True),
+                FakeMessage("their first DM", author=STRANGER, dm=True), FakeMessage("my follow-up", dm=True),
+                FakeMessage("our follow-up", author=STRANGER), FakeMessage("!new", dm=True)):
+        run(bot.on_message(msg))
+    assert agent.prompts == ["our channel", "our follow-up"] and agent.resets == 0
+    assert bot._chats[ME].agent.prompts == ["my first DM", "my follow-up"] and bot._chats[ME].agent.resets == 1
+    assert bot._chats[STRANGER].agent.prompts == ["their first DM"] and bot._chats[STRANGER].agent.resets == 0
 
 
 def test_long_reply_is_split():
@@ -264,6 +277,32 @@ def test_reactions_ignored_from_strangers_bot_and_untracked_messages():
     run(bot.on_raw_reaction_add(payload(12345, "👍")))                  # not one of our music replies
     run(bot.on_raw_reaction_add(payload(mid, "🎉")))                     # unrelated emoji
     assert channel.sent == [] and memory.recent_feedback() == []
+
+
+def test_calendar_on_stop_reply_and_as_message_hands_back_to_plan():
+    bot, agent, _, _ = make_bot()
+    channel = FakeChannel(CHANNEL)
+    bot.get_channel = lambda cid: channel
+    calls = []
+
+    async def continue_plan():
+        calls.append(True)
+        return {"action": "continue_plan", "note": "The day plan chose jazz."}
+
+    agent.tools.controls.continue_plan = continue_plan
+    stopped = FakeMessage("!stop", channel=channel)
+    run(bot.on_message(stopped))
+    reply = stopped.replies[0]
+    assert reply.reactions == ["📅"]
+    run(bot.on_raw_reaction_add(payload(reply.id, "📅", user=STRANGER)))
+    run(bot.on_raw_reaction_add(payload(reply.id, "📅", channel=OTHER_CHANNEL)))
+    run(bot.on_raw_reaction_add(payload(reply.id, "👎")))
+    assert not calls
+    run(bot.on_raw_reaction_add(payload(reply.id, "📅")))
+    assert calls == [True] and "chose jazz" in channel.sent[-1].content
+    msg = FakeMessage("📅")
+    run(bot.on_message(msg))
+    assert len(calls) == 2 and "chose jazz" in msg.replies[0].content and not agent.prompts
 
 
 def test_format_taste_empty():

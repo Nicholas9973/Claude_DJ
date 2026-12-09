@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import asyncio
 import random
+import sqlite3
 from collections.abc import Callable
 from dataclasses import asdict
 from datetime import datetime
@@ -18,9 +19,17 @@ from music_agent.learning.memory import Memory
 from music_agent.learning.playlists import PlaylistStore, track_item
 from music_agent.learning.watcher import PlaybackWatcher
 from music_agent.models import MediaItem, part_of_day
+from music_agent.playback_schedule import (
+    PausedTrack,
+    PlaybackControls,
+    PlaybackRequest,
+    PlaybackSchedule,
+    SupersededPause,
+    VolumeFade,
+)
 from music_agent.players.base import MODES, Player, PlayerError, PolicyError
 from music_agent.providers.base import MusicProvider, ProviderError, TrackLookup
-from music_agent.text import format_minutes, format_track_time
+from music_agent.text import core_title, format_minutes, format_track_time, norm
 from music_agent.weather import WeatherService
 
 MAX_TRACKS_PER_CALL = 50
@@ -60,7 +69,8 @@ class MusicTools:
     def __init__(self, config: Config, player: Player, provider: MusicProvider,
                  now_fn: Callable[[], datetime] = datetime.now,
                  memory: Memory | None = None, weather: WeatherService | None = None,
-                 watcher: PlaybackWatcher | None = None, playlists: PlaylistStore | None = None):
+                 watcher: PlaybackWatcher | None = None, playlists: PlaylistStore | None = None,
+                 controls: PlaybackControls | None = None):
         self.config = config
         self.player = player
         self.provider = provider
@@ -69,6 +79,8 @@ class MusicTools:
         self.weather = weather
         self.watcher = watcher
         self.playlists = playlists
+        self.controls = controls or PlaybackControls()
+        self.auto_revision: int | None = None
         self.request_id: int | None = None
         self.source: str | None = None
         self.random = random.Random()  # for shuffling playlists; seeded in tests
@@ -101,7 +113,7 @@ class MusicTools:
             "weekday": now.strftime("%A"),
             "date": now.strftime("%Y-%m-%d"),
             "part_of_day": part_of_day(now.hour),
-            "quiet_hours": f"{safety.quiet_start:%H:%M}-{safety.quiet_end:%H:%M}",
+            "quiet_hours": safety.quiet_hours_text(),
             "in_quiet_hours": safety.in_quiet_hours(now.time()),
             "volume_cap": safety.volume_cap(now.time()),
         }
@@ -161,11 +173,12 @@ class MusicTools:
     # ------------------------------------------------------------ play
     async def play_tracks(self, tracks: list[dict[str, str]], mode: str = "replace",
                           rooms: str | list[str] | None = None, for_others: bool = False,
-                          genre: str | None = None) -> dict[str, Any]:
+                          genre: str | None = None, asked_for: bool = False, at: str | None = None) -> dict[str, Any]:
         """Look up each requested song, then queue the ones found, in order.
 
         Lookups run in parallel (``SEARCH_CONCURRENCY`` at a time); duplicates
-        are queued once.
+        are queued once. Songs queued in the last ``rest_track_days`` days are
+        left out (see ``_resting``) and listed in ``resting``.
 
         Args:
             tracks: ``{"title", "artist", "album"?}`` dicts.
@@ -175,10 +188,14 @@ class MusicTools:
                 listening to it doesn't train the owner's taste.
             genre: The genre the DJ chose for this set; ``get_context`` shows
                 it as ``current_genre`` for a while, to keep later requests consistent.
+            asked_for: The person named these songs, so they play even if
+                they were played lately (ignored for the day plan's requests).
+            at: Optional ISO date and time for a prepared selection.
 
         Returns:
-            What was queued, total duration, and for each miss why it was
-            missed plus the artist's real tracks to substitute.
+            What was queued, total duration, for each miss why it was
+            missed plus the artist's real tracks to substitute, and the songs
+            left out because they were played lately.
 
         Raises:
             ToolError: Bad arguments, a safety refusal, or a player error.
@@ -190,14 +207,47 @@ class MusicTools:
         if len(tracks) > MAX_TRACKS_PER_CALL:
             raise ToolError(f"At most {MAX_TRACKS_PER_CALL} tracks per call; split into several calls with mode='append'.")
 
+        tracks, resting = await self._resting(tracks, asked_for)
+        rested = {"resting": resting, "resting_note": (
+            f"Played in the last {self._rest_days():g} days, so left out. Queue fresh songs instead "
+            "(mode 'append'), preferably less obvious ones.")} if resting else {}
+        if not tracks:
+            return {"queued": 0, **rested, "note": "Every song was played lately, so nothing changed. "
+                                                   "Pick other, fresher songs."}
         items, not_found = await self.lookup_tracks(tracks)
         if not items:
-            return {"queued": 0, "not_found": not_found,
+            return {"queued": 0, "not_found": not_found, **rested,
                     "note": "Nothing was found, so nothing changed. Pick other tracks, "
                             "preferably from catalogue_tracks_by_artist."}
-        out = await self._queue(items, mode, rooms, for_others)
-        await self._set_genre(genre)
-        return {**out, "not_found": not_found}
+        out = await self._queue(items, mode, rooms, for_others, genre, at)
+        return {**out, "not_found": not_found, **rested}
+
+    def _rest_days(self) -> float:
+        """How long a queued track rests (``rest_track_days`` on the Taste page); 0 without memory."""
+        return float(self.memory.tuning()["rest_track_days"]) if self.memory else 0
+
+    async def _resting(self, tracks: list[dict[str, str]],
+                       asked_for: bool) -> tuple[list[dict[str, str]], list[str]]:
+        """Split requested songs into the ones to look up and the ones resting (played lately).
+
+        The curator's quiz samples and the GUI aren't limited, and neither is
+        the DJ when the person named the songs; the day plan always is.
+
+        Returns:
+            ``(songs to look up, "Title - Artist" of the resting ones)``.
+        """
+        days = self._rest_days()
+        if not days or self.source in ("curator", "gui") or (asked_for and self.source != "auto"):
+            return tracks, []
+        played = await asyncio.to_thread(self.memory.played_since, days)
+        keep, resting = [], []
+        for spec in tracks:
+            key = (core_title(spec.get("title")), norm(spec.get("artist")))
+            if key in played:
+                resting.append(f"{spec.get('title')} - {spec.get('artist', '?')}")
+            else:
+                keep.append(spec)
+        return keep, resting
 
     async def lookup_tracks(self, tracks: list[dict[str, str]]) -> tuple[list[MediaItem], list[dict[str, Any]]]:
         """Find requested songs in the catalogue (``SEARCH_CONCURRENCY`` lookups at a time).
@@ -235,13 +285,29 @@ class MusicTools:
         return list(await asyncio.gather(*(lookup(t) for t in tracks)))
 
     async def _queue(self, items: list[MediaItem], mode: str, rooms: str | list[str] | None,
-                     for_others: bool = False) -> dict[str, Any]:
+                     for_others: bool = False, genre: str | None = None, at: str | None = None) -> dict[str, Any]:
         """Queue found tracks, record them as plays (and for whom), and summarise what happened."""
-        self._starting(mode, for_others)
-        result = await self._run(self.player.play, items, rooms, mode)
-        if self.memory and result.queued:
-            await asyncio.to_thread(self.memory.record_plays, result.queued, self.request_id, self.source,
-                                    "others" if for_others else "me")
+        if at is not None:
+            return self._schedule(at, PlaybackRequest(action="play", items=items, mode=mode, rooms=rooms,
+                                                      for_others=for_others, genre=genre))
+        if self.source == "auto" and mode == "replace":
+            mode = "replace_upcoming"
+        async with self.controls.lock:
+            if self.source == "auto" and self.auto_revision is not None and self.auto_revision != self.controls.revision:
+                raise ToolError("A newer playback request superseded this day-plan selection.")
+            if mode == "replace" and self.watcher:
+                self.watcher.ignore_next_change()
+            result = await self._run(self.player.play, items, rooms, mode,
+                                     identify_selection=self.source == "auto" and self.memory is not None)
+            if self.memory and result.queued:
+                if result.selection:
+                    await asyncio.to_thread(self.memory.remember_plan_selection, result.selection)
+                if mode in ("replace", "replace_upcoming"):
+                    self.memory.queue_audience = "others" if for_others else "me"
+                await asyncio.to_thread(self.memory.record_plays, result.queued, self.request_id, self.source,
+                                        "others" if for_others else "me")
+            await self._set_genre(genre)
+            await self._music_wanted()
         total = sum(i.duration_s or 0 for i in result.queued)
         out = {
             "queued": len(result.queued),
@@ -254,31 +320,27 @@ class MusicTools:
         }
         if for_others or (self.memory and self.memory.guest_until()):
             out["for_others"] = True
-        await self._music_wanted()
+        if result.note:
+            out["note"] = result.note
         return out
 
     async def _music_wanted(self) -> None:
         """The person started music: the orchestrator's quiet period after a stop is over."""
-        if self.memory and self.source != "auto":
-            await asyncio.to_thread(self.memory.end_quiet)
+        if self.source != "auto":
+            self.controls.revision += 1
+            if self.controls.schedule:
+                self.controls.schedule.cancel_pause_resumes()
+            if self.memory:
+                await asyncio.to_thread(self.memory.end_quiet)
 
     async def _set_genre(self, genre: str | None) -> None:
         """Record the genre of the set for the request being handled (see ``Memory.current_genre``)."""
         if genre and genre.strip() and self.memory and self.request_id:
             await asyncio.to_thread(self.memory.set_request_genre, self.request_id, genre)
 
-    def _starting(self, mode: str, for_others: bool) -> None:
-        """Before queueing: a new queue isn't a skip of the old one, and remember who it's for."""
-        if mode != "replace":
-            return
-        if self.watcher:
-            self.watcher.ignore_next_change()
-        if self.memory:
-            self.memory.queue_audience = "others" if for_others else "me"
-
     async def play_playlist(self, name: str | int, mode: str = "replace", rooms: str | list[str] | None = None,
                             shuffle: bool = False, for_others: bool = False,
-                            genre: str | None = None) -> dict[str, Any]:
+                            genre: str | None = None, at: str | None = None) -> dict[str, Any]:
         """Play a saved playlist. Its tracks are already known, so this needs no searching.
 
         Tracks saved under another music service (after switching service)
@@ -291,6 +353,7 @@ class MusicTools:
             shuffle: Play the tracks in random order.
             for_others: The music is for other people; see ``play_tracks``.
             genre: The genre of the set; see ``play_tracks``.
+            at: Optional ISO date and time for the playlist.
 
         Returns:
             What was queued (the first few titles) and the total length.
@@ -329,8 +392,9 @@ class MusicTools:
         if not items:
             raise ToolError(f"None of the tracks in '{playlist['name']}' could be found in the catalogue.")
 
-        out = await self._queue(items, mode, rooms, for_others)
-        await self._set_genre(genre)
+        out = await self._queue(items, mode, rooms, for_others, genre, at)
+        if at is not None:
+            return {"playlist": playlist["name"], **out, "not_found": not_found}
         shown = 8
         more = len(out["tracks"]) - shown
         return {"playlist": playlist["name"], **out, "shuffled": shuffle,
@@ -353,7 +417,7 @@ class MusicTools:
         return playlist
 
     async def play_item(self, ref: str, mode: str = "replace", rooms: str | list[str] | None = None,
-                        for_others: bool = False, genre: str | None = None) -> dict[str, Any]:
+                        for_others: bool = False, genre: str | None = None, at: str | None = None) -> dict[str, Any]:
         """Play a search result (album, playlist or track) by its ref.
 
         Args:
@@ -362,6 +426,7 @@ class MusicTools:
             rooms: Room names, or None for the default.
             for_others: The music is for other people; see ``play_tracks``.
             genre: The genre of the set; see ``play_tracks``.
+            at: Optional ISO date and time for the item.
 
         Returns:
             What was queued and where.
@@ -376,38 +441,126 @@ class MusicTools:
         if provider != self.provider.name:
             raise ToolError(f"ref is for provider '{provider}', current provider is '{self.provider.name}'")
         item = MediaItem(provider, kind, item_id, title=ref)
-        self._starting(mode, for_others)
-        result = await self._run(self.player.play, [item], rooms, mode)
-        await self._set_genre(genre)
-        await self._music_wanted()
-        return {"queued": ref, "kind": kind, "mode": mode, "rooms": result.rooms, "volume": result.volume}
+        out = await self._queue([item], mode, rooms, for_others, genre, at)
+        if at is not None:
+            return out
+        return {"queued": ref, "kind": kind, "mode": out["mode"], "rooms": out["rooms"], "volume": out["volume"],
+                **({"note": out["note"]} if "note" in out else {})}
 
     # ------------------------------------------------------------ control
-    async def playback_control(self, action: str) -> dict[str, Any]:
-        """Pause, resume, skip or stop.
+    async def playback_control(self, action: str, at: str | None = None, minutes: int | None = None) -> dict[str, Any]:
+        """Control playback immediately, after this song, or at a specific time.
 
         Args:
-            action: ``"pause"``, ``"resume"``, ``"skip"`` or ``"stop"``.
+            action: pause, resume, skip, stop, stop_after_track or continue_day_plan.
+            at: Optional future ISO timestamp for stop, pause or resume.
+            minutes: Pause now for this duration, then resume the same track and group.
 
         Returns:
             ``{"done": action}``, with a note when the day plan now stays quiet.
             Stopping or pausing (by anyone but the orchestrator) keeps the
             orchestrator from starting music for a few hours; resuming ends that.
         """
+        if self.source == "auto" and (self.auto_revision is not None or action == "continue_day_plan"):
+            raise ToolError("The automatic DJ can only select music for the day plan.")
+        resume_at = None
+        if minutes is not None:
+            if action != "pause" or at is not None or type(minutes) is not int or minutes < 1:
+                raise ToolError("Use a positive whole number of minutes with an immediate pause.")
+            if self.memory is None:
+                raise ToolError("A timed pause needs playback memory.")
+            try:
+                deadline = self._scheduler().now().timestamp() + minutes * 60
+                resume_at = datetime.fromtimestamp(deadline).astimezone().isoformat()
+            except (OverflowError, OSError, ValueError):
+                raise ToolError("This pause ends outside the supported date range.") from None
+        if at is not None:
+            if action not in ("stop", "pause", "resume"):
+                raise ToolError("Only stop, pause and resume can be scheduled for a clock time.")
+            return self._schedule(at, PlaybackRequest(action=action))
+        if action == "continue_day_plan":
+            if self.controls.continue_plan is None:
+                raise ToolError("Continue the day plan in the running DJ service.")
+            return await self.controls.continue_plan()
+        async with self.controls.lock:
+            return await self._control_now(action, resume_at)
+
+    async def _control_now(self, action: str, resume_at: str | None = None) -> dict[str, Any]:
         actions = {"pause": self.player.pause, "resume": self.player.resume,
-                   "skip": self.player.skip, "stop": self.player.stop}
+                   "skip": self.player.skip, "stop": self.player.stop, "stop_after_track": self.player.stop_after_track}
         if action not in actions:
             raise ToolError(f"action must be one of {sorted(actions)}")
-        await self._run(actions[action])
+        current = await self._run(self.player.now_playing) if resume_at else None
+        if current and current.state not in ("PLAYING", "PAUSED_PLAYBACK"):
+            raise ToolError("There is no active playback to pause for that duration.")
+        title = await self._run(actions[action])
         out: dict[str, Any] = {"done": action}
+        if action == "stop_after_track":
+            out["note"] = f"Finishing {title}. The upcoming queue has been cleared."
+        if self.source != "auto" and action != "resume":
+            self.controls.revision += 1
+            if self.controls.schedule:
+                self.controls.schedule.cancel_pause_resumes()
         if self.memory and self.source != "auto":
-            if action in ("pause", "stop"):
-                await asyncio.to_thread(self.memory.start_quiet, self.source)
+            if action == "stop_after_track":
+                await asyncio.to_thread(self.memory.start_quiet, "after_track")
+            elif action in ("pause", "stop"):
+                quiet_id = await asyncio.to_thread(self.memory.start_quiet, "timed_pause" if resume_at else self.source)
+                if resume_at and current:
+                    track = PausedTrack(quiet_id=quiet_id, rooms=current.rooms, title=current.title,
+                                        artist=current.artist, queue_position=current.queue_position)
+                    try:
+                        job = self._schedule(resume_at, PlaybackRequest(action="resume", paused_track=track))
+                    except (ToolError, OSError, sqlite3.Error) as exc:
+                        raise ToolError(f"Playback is paused, but the resume timer could not be saved: {exc}") from exc
+                    return {**out, **job}
                 out["note"] = ("If the day plan is on, it won't start music again for a few hours "
                                "(asking for music ends that).")
             elif action == "resume":
                 await self._music_wanted()
         return out
+
+    def _scheduler(self) -> PlaybackSchedule:
+        if self.source == "auto" or self.controls.schedule is None:
+            raise ToolError("Timed requests need the running DJ service.")
+        return self.controls.schedule
+
+    def _schedule(self, at: str, request: PlaybackRequest) -> dict:
+        try:
+            return self._scheduler().add(at, request)
+        except ValueError as exc:
+            raise ToolError(str(exc)) from exc
+
+    async def scheduled_requests(self, cancel_id: int | None = None) -> dict:
+        """List scheduled music and timers, or cancel one by its ID."""
+        schedule = self._scheduler()
+        try:
+            if cancel_id is None:
+                return schedule.list_requests()
+            async with self.controls.lock:
+                return schedule.cancel(cancel_id)
+        except ValueError as exc:
+            raise ToolError(str(exc)) from exc
+
+    async def run_scheduled(self, request: PlaybackRequest) -> None:
+        """Execute a prepared request through the normal speaker, safety and memory controls."""
+        if paused := request.paused_track:
+            async with self.controls.lock:
+                now = await self._run(self.player.now_playing)
+                if (not self.memory or self.memory.current_quiet_id() != paused.quiet_id or now.state != "PAUSED_PLAYBACK"
+                        or now.rooms != paused.rooms or now.title != paused.title or now.artist != paused.artist
+                        or now.queue_position != paused.queue_position):
+                    raise SupersededPause("The original pause, track or speaker group changed.")
+                await self._control_now("resume")
+            return
+        if request.action != "play":
+            await self.playback_control(request.action)
+            return
+        if any(item.provider != self.provider.name for item in request.items):
+            raise ToolError("The music service has changed since this selection was scheduled.")
+        if self.memory:
+            self.request_id = self.memory.start_request(f"[Scheduled] {request.label()}", agent="dj")
+        await self._queue(request.items, request.mode, request.rooms, request.for_others, request.genre)
 
     async def set_volume(self, level: int | None = None, change: int | None = None,
                          room: str | None = None) -> dict[str, Any]:
@@ -426,14 +579,17 @@ class MusicTools:
         """
         if (level is None) == (change is None):
             raise ToolError("Give exactly one of level (0-100) or change (e.g. +4 / -4).")
-        if room and level is not None:
-            applied = await self._run(self.player.set_room_volume, room, int(level))
-        elif room:
-            applied = await self._run(self.player.change_room_volume, room, int(change))
-        elif level is not None:
-            applied = await self._run(self.player.set_volume, int(level))
-        else:
-            applied = await self._run(self.player.change_volume, int(change))
+        async with self.controls.lock:
+            if room and level is not None:
+                applied = await self._run(self.player.set_room_volume, room, int(level))
+            elif room:
+                applied = await self._run(self.player.change_room_volume, room, int(change))
+            elif level is not None:
+                applied = await self._run(self.player.set_volume, int(level))
+            else:
+                applied = await self._run(self.player.change_volume, int(change))
+            if self.controls.schedule:
+                self.controls.schedule.cancel_fades("Volume was adjusted manually.")
         cap = self.config.safety.volume_cap(self._now().time())
         out: dict[str, Any] = {"volume": applied}
         if room:
@@ -441,6 +597,44 @@ class MusicTools:
         if applied == cap:
             out["note"] = f"At the safety cap ({cap}); cannot go higher."
         return out
+
+    async def fade_volume(self, target_level: int, minutes: int, start_level: int | None = None) -> dict:
+        """Fade the active group to a target level over the requested number of minutes.
+
+        Args:
+            target_level: Desired final level, 0 to 100.
+            minutes: Positive duration in whole minutes.
+            start_level: Explicit starting level, or use the group's current level.
+        """
+        schedule = self._scheduler()
+        if schedule.player is None:
+            raise ToolError("Volume fades need the running DJ's speakers.")
+        if type(minutes) is not int or minutes < 1:
+            raise ToolError("Give a positive duration in whole minutes.")
+        levels = (target_level,) if start_level is None else (target_level, start_level)
+        if any(type(n) is not int or not 0 <= n <= 100 for n in levels):
+            raise ToolError("Volume levels must be whole numbers from 0 to 100.")
+        async with self.controls.lock:
+            current = await self._run(self.player.now_playing)
+            if current.volume is None:
+                raise ToolError("Couldn't read the group's current volume.")
+            cap = self.config.safety.volume_cap(self.now().time())
+            start = max(0, min(current.volume if start_level is None else start_level, cap))
+            target = min(target_level, cap)
+            fade = None
+            if start != target:
+                fade = VolumeFade(action="fade_volume", start=start, target=target, minutes=minutes,
+                                  started=int(schedule.now().timestamp()), last_level=start, rooms=current.rooms)
+            if start != current.volume:
+                await self._run(self.player.set_volume, start)
+            if fade:
+                out = schedule.save_fade(fade)
+            else:
+                schedule.cancel_fades("Replaced by a new volume request.")
+                out = {"volume": start, "note": "The group is already at the target level."}
+            if target != target_level or (start_level is not None and start != start_level):
+                out["volume_cap"] = cap
+            return out
 
     async def room_volumes(self) -> dict[str, Any]:
         """Every speaker's volume and saved balance.
@@ -455,7 +649,11 @@ class MusicTools:
 
     async def reset_balance(self) -> dict[str, Any]:
         """Forget the per-room balance: every speaker plays at the same level again."""
-        return {"volume": await self._run(self.player.reset_balance), "balance": "reset"}
+        async with self.controls.lock:
+            level = await self._run(self.player.reset_balance)
+            if self.controls.schedule:
+                self.controls.schedule.cancel_fades("Speaker balance was reset.")
+            return {"volume": level, "balance": "reset"}
 
     async def get_queue(self, limit: int = 20) -> dict[str, Any]:
         """List the queue.

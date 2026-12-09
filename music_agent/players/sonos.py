@@ -26,7 +26,7 @@ import soco
 from soco.exceptions import SoCoException
 
 from music_agent.config import Config
-from music_agent.models import MediaItem, NowPlaying, PlayResult, RoomVolume
+from music_agent.models import MediaItem, NowPlaying, PlayResult, QueueSelection, RoomVolume
 from music_agent.players.balance import SpeakerBalance
 from music_agent.players.base import MODES, Player, PlayerError, PolicyError
 from music_agent.providers.base import MusicProvider
@@ -93,6 +93,7 @@ class SonosPlayer(Player):
         self._now = now_fn
         self.balance = balance or SpeakerBalance()
         self._speakers: list[soco.SoCo] | None = None
+        self._active_room: str | None = None
 
     # ------------------------------------------------------------ speakers
     def refresh(self) -> None:
@@ -210,8 +211,19 @@ class SonosPlayer(Player):
         return coord
 
     def _coordinator(self) -> soco.SoCo:
-        """Coordinator of the group containing the volume-source speaker (or first speaker)."""
-        return self._group_of(self._volume_source(self.speakers())).coordinator
+        """Find the active group, including a selection playing in only one room."""
+        speakers = self.speakers()
+        preferred = next((s for s in speakers if s.player_name == self._active_room), None)
+        coord = self._group_of(preferred or self._volume_source(speakers)).coordinator
+        if len(self._members(coord)) == len(speakers) or self._state(coord) in ("PLAYING", "TRANSITIONING"):
+            return coord
+        seen = {coord}
+        for speaker in speakers:
+            other = self._group_of(speaker).coordinator
+            if other not in seen and self._state(other) in ("PLAYING", "TRANSITIONING"):
+                return other
+            seen.add(other)
+        return coord
 
     def _members(self, coord: soco.SoCo) -> list[soco.SoCo]:
         """Speakers in the coordinator's group."""
@@ -269,7 +281,7 @@ class SonosPlayer(Player):
 
     # ------------------------------------------------------------ playback
     def play(self, items: list[MediaItem], rooms: Rooms = None, mode: str = "replace",
-             force: bool = False) -> PlayResult:
+             force: bool = False, *, identify_selection: bool = False) -> PlayResult:
         """Queue items and, if needed, group the rooms and start playback.
 
         See ``Player.play``. One item failing to queue doesn't stop the others.
@@ -284,15 +296,19 @@ class SonosPlayer(Player):
 
         starting, coord, targets = self._prepare(rooms, mode, force)
         result = PlayResult(rooms=sorted(s.player_name for s in targets))
+        before = coord.get_queue(max_items=1) if identify_selection else None
+        replacing = starting and mode in ("replace", "replace_upcoming")
 
-        if mode == "replace":
-            coord.clear_queue()
-            insert_at = 0  # 0 = end of queue
+        old_tail = 0
+        if mode == "replace_upcoming" and not starting:
+            current, _ = self._playing_queue_track(coord)
+            old_tail = coord.queue_size - current
+            insert_at = current + 1 if old_tail else 0
         elif mode == "next":
             pos = coord.get_current_track_info().get("playlist_position")
             insert_at = int(pos) + 1 if pos and str(pos).isdigit() and int(pos) > 0 else 0
         else:
-            insert_at = 0
+            insert_at = 0  # append replacements first, while the old queue is still playable
 
         first_pos = None
         for item in items:
@@ -312,11 +328,37 @@ class SonosPlayer(Player):
             raise PlayerError("None of the items could be queued: "
                               + "; ".join(f"{i.label()}: {e}" for i, e in result.failed))
 
+        if mode == "replace_upcoming" and not starting:
+            # The new selection is already next. Only the old tail beyond it can
+            # be removed, even if Sonos advanced a track while items were queued.
+            try:
+                snapshot = coord.get_queue(max_items=1)
+                self._finish_current(coord, snapshot, snapshot.total_matches - old_tail)
+            except (PlayerError, *TRANSIENT) as exc:
+                result.note = f"The new selection is queued. Sonos couldn't finish updating the old queue: {exc}"
+                log.warning("%s", result.note)
         if starting:
             result.volume = self._apply_volume(targets, self._group_level(targets))
             coord.play_from_queue(first_pos - 1)
+            self._active_room = coord.player_name
+            if replacing and first_pos > 1:
+                try:
+                    snapshot = coord.get_queue(max_items=1)
+                    self._remove_range(coord, snapshot.update_id, 1, first_pos - 1)
+                    first_pos = 1
+                except TRANSIENT as exc:
+                    result.note = f"The new selection is playing. Sonos kept the earlier queue entries: {exc}"
         else:
             result.volume = self._group_level(targets)
+        if before is not None and not result.note:
+            try:
+                after = coord.get_queue(max_items=1)
+                added = after.total_matches if replacing else after.total_matches - before.total_matches + old_tail
+                if added > 0 and first_pos + added - 1 <= after.total_matches:
+                    result.selection = QueueSelection(coord.uid, before.update_id, after.update_id,
+                                                      first_pos, first_pos + added - 1)
+            except TRANSIENT as exc:
+                log.warning("Could not identify the new day-plan queue entries: %s", exc)
         return result
 
     @_refresh_and_retry_once
@@ -329,13 +371,16 @@ class SonosPlayer(Player):
         Returns:
             ``(starting, coordinator, speakers in the group)``.
         """
-        starting = mode == "replace" or self._state(self._coordinator()) != "PLAYING"
-        if starting:
-            self._check_start_allowed(force)
-            targets = self._targets(rooms)
-            return True, self._group(targets), targets
-        coord = self._coordinator()
-        return False, coord, self._members(coord)
+        if mode != "replace":
+            coord = self._coordinator()
+            state = self._state(coord)
+            if state in ("PLAYING", "TRANSITIONING"):
+                return False, coord, self._members(coord)
+            if mode == "replace_upcoming" and state not in ("PAUSED_PLAYBACK", "STOPPED", "NO_MEDIA_PRESENT"):
+                raise PlayerError("Cannot tell whether the current song has finished.")
+        self._check_start_allowed(force)
+        targets = self._targets(rooms)
+        return True, self._group(targets), targets
 
     @_refresh_and_retry_once
     def pause(self) -> None:
@@ -366,6 +411,55 @@ class SonosPlayer(Player):
     def stop(self) -> None:
         """Stop the active group."""
         self._coordinator().stop()
+
+    @staticmethod
+    def _playing_queue_track(coord: soco.SoCo) -> tuple[int, str]:
+        """Identify a Sonos queue track, excluding radio, TV and other external inputs."""
+        uri = coord.get_current_media_info().get("uri", "")
+        info = coord.get_current_track_info()
+        pos = str(info.get("playlist_position", ""))
+        if not uri.startswith("x-rincon-queue:") or not pos.isdigit() or int(pos) < 1:
+            raise PlayerError("This source has no Sonos queue track to finish.")
+        return int(pos), info.get("title") or "the current track"
+
+    @staticmethod
+    def _remove_range(coord: soco.SoCo, version: int, first: int, count: int) -> None:
+        coord.avTransport.RemoveTrackRangeFromQueue([
+            ("InstanceID", 0), ("UpdateID", version), ("StartingIndex", first), ("NumberOfTracks", count),
+        ])
+
+    def current_queue_track(self) -> tuple[str, int, int] | None:
+        """Identify the active track in a versioned speaker queue. External inputs have no queue position."""
+        coord = self._coordinator()
+        try:
+            pos, _ = self._playing_queue_track(coord)
+        except PlayerError:
+            return None
+        return coord.uid, coord.get_queue(max_items=1).update_id, pos
+
+    @staticmethod
+    def _finish_current(coord: soco.SoCo, snapshot: Any, keep: int) -> None:
+        """Remove the tail in one version-checked edit, preserving the active track."""
+        if coord.play_mode != "NORMAL":
+            coord.play_mode = "NORMAL"  # the requested order and end must be respected
+        pos = coord.get_current_track_info().get("playlist_position")
+        if not str(pos).isdigit() or int(pos) < 1:
+            raise PlayerError("The active queue changed during the request.")
+        keep = max(keep, int(pos))
+        if keep < snapshot.total_matches:
+            SonosPlayer._remove_range(coord, snapshot.update_id, keep + 1, snapshot.total_matches - keep)
+
+    def stop_after_track(self) -> str:
+        """End the queue at the playing song so Sonos stops at its natural boundary."""
+        try:
+            coord = self._coordinator()
+            if self._state(coord) != "PLAYING":
+                raise PlayerError("There is no song playing to finish.")
+            current, title = self._playing_queue_track(coord)
+            self._finish_current(coord, coord.get_queue(max_items=1), current)
+            return title
+        except TRANSIENT as exc:
+            raise PlayerError(f"Sonos couldn't set the end of the queue: {exc}") from exc
 
     @_refresh_and_retry_once
     def set_volume(self, level: int) -> int:

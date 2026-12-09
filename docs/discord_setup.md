@@ -1,6 +1,6 @@
 # Setting up the Discord bot
 
-About 10 minutes. You can do this now; the code that uses it arrives in phase 4.
+Allow about 10 minutes to set up the bot.
 Discord's developer site changes its layout from time to time, so labels may
 differ slightly from what's written here.
 
@@ -42,17 +42,18 @@ differ slightly from what's written here.
 
 ## 5. Store them for the project
 
-Copy `.env.example` to a file named `.env` in `C:\dev\Claude_music` and fill
+Copy `.env.example` to a file named `.env` in the project directory and fill
 it in (`.env` is in `.gitignore`, so git will not pick it up):
 
 ```
 DISCORD_TOKEN=paste-the-bot-token-here
-DISCORD_ALLOWED_USER_IDS=123456789012345678
+DISCORD_ALLOWED_USER_IDS=123456789012345678,987654321098765432
 DISCORD_CHANNEL_ID=123456789012345678
 ```
 
-Don't send me the token in chat; the code reads it from this file. The two
-IDs are not secret, so you can share those if something needs debugging.
+To give someone else access, let them view and send messages in `#music`,
+add their Discord user ID to the comma-separated list and restart the bot
+from the System page. Each listed person can also message the DJ privately.
 
 ## 6. Run it
 

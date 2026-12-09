@@ -22,7 +22,8 @@ def describe_call(name: str, args: dict) -> str:
         rooms = f", rooms={args['rooms']}" if args.get("rooms") else ""
         target = f" '{args.get('name')}'" if name == "save_playlist" else ""
         genre = f" ({args['genre']})" if args.get("genre") else ""
-        return f"{name}{target} [{args.get('mode', 'replace')}{rooms}] {len(tracks)} tracks{genre}: {first}{more}"
+        when = f" at {args['at']}" if args.get("at") else ""
+        return f"{name}{target}{when} [{args.get('mode', 'replace')}{rooms}] {len(tracks)} tracks{genre}: {first}{more}"
     if not args:
         return name
     return f"{name} {json.dumps(args, ensure_ascii=False)}"
@@ -44,6 +45,8 @@ def describe_result(text: str) -> str:
     nf = [m["requested"] if isinstance(m, dict) else str(m)
           for m in (data.get("not_found") or [] if isinstance(data, dict) else [])]
     missing = f"; not found: {', '.join(nf)}" if nf else ""
+    if isinstance(data, dict) and "scheduled_for" in data:
+        return f"scheduled #{data['id']} for {data['scheduled_for']}: {data['selection']}" + missing
     if isinstance(data, dict) and "queued" in data and "tracks" in data:
         source = f"'{data['playlist']}': " if data.get("playlist") else ""
         return (f"{source}queued {data['queued']} ({data.get('total_duration')}) on {', '.join(data.get('rooms', []))}"

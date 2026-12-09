@@ -10,6 +10,9 @@ __pycache__/
 .env.*
 !.env.example
 config.local.toml
+/day_plan.local.toml
+/day_plan.local.tmp
+/Claude DJ.lnk
 
 # --- Runtime data: listening history, feedback, logs ------------------------
 data/

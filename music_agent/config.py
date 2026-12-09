@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import os
+import re
 import tomllib
 from dataclasses import dataclass, field
 from datetime import time
@@ -10,6 +11,21 @@ from pathlib import Path
 
 PROJECT_ROOT = Path(__file__).resolve().parent.parent
 DEFAULT_CONFIG = PROJECT_ROOT / "config.toml"
+CLAUDE_MODELS = ("haiku", "sonnet", "opus")
+CODEX_DEFAULT = "codex"
+
+
+def is_codex_model(model: str) -> bool:
+    """Return whether a model selection uses the ChatGPT subscription through Codex."""
+    return model == CODEX_DEFAULT or model.startswith("codex:")
+
+
+def check_agent_model(model: str) -> None:
+    """Validate a saved GUI selection, including model IDs offered by Codex."""
+    if model in CLAUDE_MODELS or model == CODEX_DEFAULT:
+        return
+    if not re.fullmatch(r"codex:[a-zA-Z0-9][a-zA-Z0-9._-]{0,127}", model):
+        raise ValueError("Choose a Claude model or a model from the Codex list.")
 
 
 @dataclass
@@ -18,6 +34,8 @@ class SafetyConfig:
 
     Attributes:
         max_volume: Highest volume ever applied.
+        quiet_enabled: Turn quiet hours on or off. When off, music may start at
+            any hour (``max_volume`` still applies).
         quiet_start: Start of quiet hours (local time).
         quiet_end: End of quiet hours; may be earlier than ``quiet_start``
             for a window that crosses midnight.
@@ -27,6 +45,7 @@ class SafetyConfig:
     """
 
     max_volume: int = 35
+    quiet_enabled: bool = True
     quiet_start: time = time(23, 0)
     quiet_end: time = time(8, 0)
     quiet_mode: str = "block"
@@ -39,14 +58,27 @@ class SafetyConfig:
             now: Local time of day.
 
         Returns:
-            True inside the window. Always False if start equals end.
+            True inside the window. Always False if quiet hours are turned
+            off or start equals end.
         """
+        if not self.quiet_enabled:
+            return False
         start, end = self.quiet_start, self.quiet_end
         if start == end:
             return False
         if start < end:
             return start <= now < end
         return now >= start or now < end  # window crosses midnight
+
+    def quiet_hours_text(self) -> str:
+        """Describe the quiet hours for display.
+
+        Returns:
+            ``"HH:MM-HH:MM"``, or ``"off"`` when quiet hours are turned off.
+        """
+        if not self.quiet_enabled:
+            return "off"
+        return f"{self.quiet_start:%H:%M}-{self.quiet_end:%H:%M}"
 
     def volume_cap(self, now: time) -> int:
         """Return the highest volume allowed at a given time.
@@ -93,10 +125,10 @@ class MusicConfig:
 
 @dataclass
 class AgentConfig:
-    """Claude agent settings.
+    """Agent settings shared by the GUI, Discord and terminal.
 
     Attributes:
-        model: The DJ's model: ``"sonnet"``, ``"haiku"``, ``"opus"`` or a full model id.
+        model: The DJ's Claude model, ``codex``, or ``codex:<model-id>``.
         curator_model: The curator's model (it runs less often, so a stronger one).
         orchestrator_model: The model of the orchestrator, which runs the day plan.
         max_turns: Safety net against runaway tool loops.

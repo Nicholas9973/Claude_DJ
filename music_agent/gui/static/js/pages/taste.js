@@ -74,7 +74,7 @@ export default {
             wide: true, hint: "How much each signal counts and where “liked” and “avoided” begin. Changed values are highlighted.",
           }),
           card("Raw profile", h("details", { class: "raw" },
-            h("summary", {}, "Exactly what Claude sees in get_context"),
+            h("summary", {}, "Exactly what the DJ sees in get_context"),
             h("pre", { class: "json" }, JSON.stringify(p, null, 2))), { wide: true })));
       if (quiet) window.scrollTo(0, scroll);
     }

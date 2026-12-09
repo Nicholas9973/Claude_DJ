@@ -28,7 +28,7 @@ def create_app(runtime: Runtime) -> FastAPI:
     Returns:
         The app; API docs are served at ``/docs``.
     """
-    app = FastAPI(title="Claude Music DJ", summary="Local control panel for the music agent.")
+    app = FastAPI(title="Music DJ", summary="Local control panel for the music agent.")
     app.state.runtime = runtime
     for router in ROUTERS:
         app.include_router(router, prefix="/api")

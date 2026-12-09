@@ -41,15 +41,18 @@ from music_agent.text import format_minutes
 
 log = logging.getLogger("music_agent.discord")
 
-REACTIONS = {"👍": "like", "👎": "dislike", "⏭️": "skip"}
+PLAN_EMOJI = "📅"
+REACTIONS = {"👍": "like", "👎": "dislike", "⏭️": "skip", PLAN_EMOJI: "continue_day_plan"}
 DISCORD_LIMIT = 1900  # Discord allows 2000 characters; keep a margin
 
 HELP = """**Talk to me normally** - "play something upbeat", "calm music in Night only", \
 "more like this", "no more Coldplay", "love this".
 **Instant commands** (no AI, no credit):
 `!now` what's playing · `!queue` upcoming · `!skip` · `!pause` · `!resume` · `!stop`
-`!vol 20` / `!vol +3` / `!vol -3` · `!new` fresh conversation · `!taste` what I've learned
-**Reactions** under my music replies: 👍 like this track · 👎 dislike + skip · ⏭️ skip"""
+`!vol 20` / `!vol +3` / `!vol -3` · `!new` fresh conversation · `!taste` what I've learned · `!finish` stop after this song
+Try “fade from volume 12 to 6 over an hour”, “stop in 30 minutes”, or “what's scheduled?”
+**Day plan** · `!plan` or 📅 asks the orchestrator to choose what plays next.
+**Reactions** under my music replies: 👍 like this track · 👎 dislike + skip · ⏭️ skip · 📅 continue the day plan"""
 
 
 # ----------------------------------------------------------------- settings
@@ -164,6 +167,7 @@ class TurnSummary:
     tracks_queued: int = 0
     minutes: int = 0
     started_music: bool = False
+    stopped_music: bool = False
     seconds: float = 0.0
     cost_usd: float | None = None
     error: str | None = None
@@ -203,6 +207,8 @@ async def run_agent(agent: MusicAgent, text: str) -> TurnSummary:
                 continue
             if not isinstance(data, dict):
                 continue
+            if data.get("done") in ("pause", "stop", "stop_after_track"):
+                summary.stopped_music = True
             if "tracks" in data and isinstance(data.get("queued"), int) and data["queued"] > 0:
                 summary.tracks_queued += data["queued"]               # play_tracks
                 summary.minutes += _minutes(data.get("total_duration"))
@@ -224,6 +230,15 @@ async def run_agent(agent: MusicAgent, text: str) -> TurnSummary:
 
 
 # ----------------------------------------------------------------- bot
+@dataclass
+class DiscordConversation:
+    """Model session and reset counters for one Discord channel or DM."""
+
+    agent: MusicAgent
+    last_request: float = 0.0
+    turns: int = 0
+
+
 class MusicBot(discord.Client):
     """Discord client that passes allowed users' messages to the agent.
 
@@ -233,18 +248,21 @@ class MusicBot(discord.Client):
         agent: The conversation; defaults to a new ``MusicAgent``.
     """
 
-    def __init__(self, settings: BotSettings, app: App | None = None, agent: MusicAgent | None = None):
+    def __init__(self, settings: BotSettings, app: App | None = None, agent: MusicAgent | None = None,
+                 agent_factory: Callable[[App], MusicAgent] = MusicAgent):
         intents = discord.Intents.default()
         intents.message_content = True  # also enable "Message Content Intent" in the developer portal
         super().__init__(intents=intents)
         self.settings = settings
         self.app = app or build()
-        self.agent = agent or MusicAgent(self.app)
+        self._agent_factory = agent_factory
+        self.agent = agent or agent_factory(self.app)
+        self._default_chat = DiscordConversation(self.agent)
+        self._chats: dict[int | None, DiscordConversation] = {}
         self.cfg = self.app.config.discord
         self._lock = asyncio.Lock()           # one Claude request at a time
-        self._last_request = 0.0
-        self._turns = 0
         self._music_messages: deque[int] = deque(maxlen=200)  # replies that carry feedback reactions
+        self._plan_replies: deque[int] = deque(maxlen=200)
         self._ready_once = False
 
     # ---------------------------------------------------------- lifecycle
@@ -255,6 +273,9 @@ class MusicBot(discord.Client):
 
     async def close(self) -> None:
         """Stop the agent, then disconnect (the runtime owns the playback watcher)."""
+        for chat in self._chats.values():
+            if chat is not self._default_chat:
+                await chat.agent.close()
         await self.agent.close()
         await super().close()
 
@@ -295,19 +316,28 @@ class MusicBot(discord.Client):
         text = (message.content or "").strip()
         if not text:
             return
-        if text.startswith("!"):
+        if text == PLAN_EMOJI:
+            await self.handle_command(message, "!plan")
+        elif text.startswith("!"):
             await self.handle_command(message, text)
         else:
             await self.handle_request(message, text)
 
-    async def _maybe_reset_conversation(self) -> None:
+    def _chat_for(self, message: Any) -> DiscordConversation:
+        """One shared channel conversation and one private conversation per allowed DM user."""
+        key = message.author.id if message.guild is None else None
+        if key not in self._chats:
+            self._chats[key] = (DiscordConversation(self._agent_factory(self.app))
+                                if self._chats else self._default_chat)
+        return self._chats[key]
+
+    async def _maybe_reset_conversation(self, chat: DiscordConversation) -> None:
         """Start a fresh conversation after a long idle or many turns (keeps requests cheap)."""
-        idle = time.monotonic() - self._last_request if self._last_request else 0
-        if self._turns and (idle > self.cfg.idle_reset_minutes * 60
-                            or self._turns >= self.cfg.max_turns_per_conversation):
-            log.info("Starting a fresh conversation (idle %.0f min, %d turns)", idle / 60, self._turns)
-            await self.agent.reset()
-            self._turns = 0
+        idle = time.monotonic() - chat.last_request if chat.last_request else 0
+        if chat.turns and (idle > self.cfg.idle_reset_minutes * 60 or chat.turns >= self.cfg.max_turns_per_conversation):
+            log.info("Starting a fresh conversation (idle %.0f min, %d turns)", idle / 60, chat.turns)
+            await chat.agent.reset()
+            chat.turns = 0
 
     async def handle_request(self, message: Any, text: str) -> None:
         """Answer one message with the agent, one request at a time.
@@ -319,19 +349,20 @@ class MusicBot(discord.Client):
         if self._lock.locked():
             await _safe(message.add_reaction("⏳"))
         async with self._lock:
-            await self._maybe_reset_conversation()
+            chat = self._chat_for(message)
+            await self._maybe_reset_conversation(chat)
             try:
                 async with message.channel.typing():
-                    summary = await run_agent(self.agent, text)
+                    summary = await run_agent(chat.agent, text)
             except Exception as exc:
                 log.exception("Agent request failed")
                 await message.reply(f"Sorry, something went wrong: {exc}", mention_author=False)
-                await _safe(self.agent.reset())  # a broken session shouldn't poison the next request
-                self._turns = 0
+                await _safe(chat.agent.reset())
+                chat.turns = 0
                 return
             finally:
-                self._last_request = time.monotonic()
-            self._turns += 1
+                chat.last_request = time.monotonic()
+            chat.turns += 1
 
         reply = summary.reply.strip() or ("Something went wrong on my side; please try again."
                                           if summary.error else "Done.")
@@ -343,13 +374,17 @@ class MusicBot(discord.Client):
             self._music_messages.append(last.id)
             for emoji in REACTIONS:
                 await _safe(last.add_reaction(emoji))
+        elif last is not None and summary.stopped_music and self.cfg.feedback_reactions:
+            self._plan_replies.append(last.id)
+            await _safe(last.add_reaction(PLAN_EMOJI))
 
     # ---------------------------------------------------------- reactions
     async def on_raw_reaction_add(self, payload: Any) -> None:
-        """Handle 👍 👎 ⏭️ on music replies from allowed users."""
+        """Handle feedback, skip and day-plan reactions from allowed users."""
         if self.user and payload.user_id == self.user.id:
             return
-        if payload.message_id not in self._music_messages:
+        if payload.message_id not in self._music_messages and not (
+                str(payload.emoji) == PLAN_EMOJI and payload.message_id in self._plan_replies):
             return
         is_dm = payload.guild_id is None
         if not self.allowed(payload.user_id, payload.channel_id, is_dm):
@@ -372,6 +407,9 @@ class MusicBot(discord.Client):
         """
         tools = self.agent.tools
         try:
+            if action == "continue_day_plan":
+                result = await tools.playback_control(action)
+                return f"{PLAN_EMOJI} {result['note']}"
             if action == "skip":
                 await tools.playback_control("skip")
                 return "⏭️ Skipped."
@@ -386,15 +424,19 @@ class MusicBot(discord.Client):
     # ---------------------------------------------------------- commands
     async def handle_command(self, message: Any, text: str) -> None:
         """Reply to a ``!`` command."""
-        reply = await self.command(text)
+        reply = await self.command(text, message)
         for chunk in split_message(reply):
-            await message.reply(chunk, mention_author=False)
+            sent = await message.reply(chunk, mention_author=False)
+        if self.cfg.feedback_reactions and text.strip().lower() in ("!stop", "!pause", "!finish"):
+            self._plan_replies.append(sent.id)
+            await _safe(sent.add_reaction(PLAN_EMOJI))
 
-    async def command(self, text: str) -> str:
+    async def command(self, text: str, message: Any = None) -> str:
         """Run a ``!`` command without Claude (no credit used).
 
         Args:
             text: The message, e.g. ``"!vol +3"``.
+            message: The Discord message identifying the conversation for a reset.
 
         Returns:
             The reply text.
@@ -405,6 +447,10 @@ class MusicBot(discord.Client):
         try:
             if cmd in ("help", "h", "?"):
                 return HELP
+            if cmd == "plan":
+                return await self.reaction_action("continue_day_plan")
+            if cmd == "finish":
+                return (await tools.playback_control("stop_after_track"))["note"]
             if cmd in ("skip", "next", "pause", "resume", "play", "stop"):
                 action = {"next": "skip", "play": "resume"}.get(cmd, cmd)
                 await tools.playback_control(action)
@@ -432,8 +478,9 @@ class MusicBot(discord.Client):
                 return "\n".join(lines) or "The queue is empty."
             if cmd in ("new", "reset"):
                 async with self._lock:
-                    await self.agent.reset()
-                    self._turns = 0
+                    chat = self._chat_for(message) if message is not None else self._default_chat
+                    await chat.agent.reset()
+                    chat.turns = 0
                 return "🆕 Fresh conversation started (your taste profile is kept)."
             if cmd == "taste":
                 if not self.app.memory:
@@ -538,7 +585,7 @@ class BotRunner:
             log.warning("Discord bot not started: %s", exc)
             return False
         self._state, self.problem = "connecting", None
-        self.bot = MusicBot(settings, app=self.app, agent=self._agent_factory(self.app))
+        self.bot = MusicBot(settings, app=self.app, agent_factory=self._agent_factory)
         self._task = asyncio.create_task(self._run(self.bot, settings.token), name="discord-bot")
         return True
 

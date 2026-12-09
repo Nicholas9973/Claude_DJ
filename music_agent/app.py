@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 
 from music_agent.config import PROJECT_ROOT, Config, load_config
@@ -10,6 +10,7 @@ from music_agent.dayplan import DAY_PLAN_PATH
 from music_agent.learning.memory import Memory
 from music_agent.learning.playlists import PlaylistStore
 from music_agent.learning.watcher import PlaybackWatcher
+from music_agent.playback_schedule import PlaybackControls
 from music_agent.players.balance import SpeakerBalance
 from music_agent.players.sonos import SonosPlayer
 from music_agent.providers.base import MusicProvider
@@ -44,6 +45,7 @@ class App:
     playlists: PlaylistStore | None = None
     trackinfo: TrackInfoService | None = None
     day_plan_path: Path = DAY_PLAN_PATH
+    controls: PlaybackControls = field(default_factory=PlaybackControls)
 
 
 def build(config: Config | None = None, with_memory: bool = True) -> App:

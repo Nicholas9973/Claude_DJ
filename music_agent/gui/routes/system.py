@@ -10,16 +10,17 @@ from typing import Any
 from fastapi import APIRouter
 from pydantic import BaseModel
 
+from music_agent.agent.codex import available_models
 from music_agent.agent.server import ROLE_TOOLS
 from music_agent.agent.session import model_for
+from music_agent.config import CLAUDE_MODELS
 from music_agent.gui.routes.deps import MemoryDep, RuntimeDep
-from music_agent.learning.memory import AGENT_MODELS
 
 router = APIRouter(tags=["system"])
 
 
 class ModelChoice(BaseModel):
-    """An agent's model: one of ``AGENT_MODELS``, or None to use the one in config.toml."""
+    """A provider/model selection, or None for the config.toml default."""
 
     model: str | None = None
 
@@ -31,11 +32,11 @@ async def status(rt: RuntimeDep) -> dict[str, Any]:
     now = datetime.now().time()
     return {
         "bot": rt.bot.status(),
-        "agent": {"models": _models(rt), "choices": list(AGENT_MODELS), "service": cfg.music.service},
+        "agent": {"models": _models(rt), "choices": list(CLAUDE_MODELS), "service": cfg.music.service},
         "safety": {
             "max_volume": cfg.safety.max_volume,
             "volume_cap_now": cfg.safety.volume_cap(now),
-            "quiet_hours": f"{cfg.safety.quiet_start:%H:%M}-{cfg.safety.quiet_end:%H:%M}",
+            "quiet_hours": cfg.safety.quiet_hours_text(),
             "quiet_mode": cfg.safety.quiet_mode,
             "in_quiet_hours": cfg.safety.in_quiet_hours(now),
         },
@@ -44,6 +45,15 @@ async def status(rt: RuntimeDep) -> dict[str, Any]:
         "started_at": rt.started_at.isoformat(timespec="seconds"),
         "log_file": str(rt.log_file) if rt.log_file else None,
     }
+
+
+@router.get("/agents/codex/models")
+async def codex_models() -> dict[str, Any]:
+    """Check the local ChatGPT login and return its model picker choices."""
+    try:
+        return {"models": await available_models(), "error": None}
+    except (RuntimeError, OSError) as exc:
+        return {"models": [], "error": str(exc)}
 
 
 @router.put("/agents/{role}/model")

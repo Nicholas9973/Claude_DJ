@@ -120,7 +120,7 @@ def main(argv: list[str] | None = None) -> int:
     p = argparse.ArgumentParser(prog="music_agent.chat", description=__doc__,
                                 formatter_class=argparse.RawDescriptionHelpFormatter)
     p.add_argument("request", nargs="*", help="one request to run, then exit")
-    p.add_argument("--model", help="override config and the GUI: sonnet / haiku / opus / full model id")
+    p.add_argument("--model", help="override the GUI: a Claude alias or model ID, codex, or codex:<model-id>")
     p.add_argument("--show-results", action="store_true", help="print full tool results")
     p.add_argument("--curator", action="store_true", help="talk to the taste curator instead of the DJ")
     p.add_argument("-v", "--verbose", action="store_true")

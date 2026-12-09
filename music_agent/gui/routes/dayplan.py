@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import asyncio
-from datetime import timedelta
 from typing import Any
 
 from fastapi import APIRouter, Body
@@ -21,9 +20,11 @@ async def get_plan(rt: RuntimeDep) -> dict[str, Any]:
     now = rt.tools.now()
     quiet_until = None
     if rt.app.memory:
-        since = await asyncio.to_thread(rt.app.memory.quiet_since)
-        if since and since + timedelta(hours=float(plan.quiet_after_stop_hours)) > now:
-            quiet_until = (since + timedelta(hours=float(plan.quiet_after_stop_hours))).isoformat(timespec="minutes")
+        active = await asyncio.to_thread(rt.app.memory.active_quiet)
+        if active:
+            deadline = rt.app.controls.quiet_deadline(*active, plan.quiet_after_stop_hours)
+            if deadline > now:
+                quiet_until = deadline.isoformat(timespec="minutes")
     return {"plan": plan.as_dict(), "today": plan.today(now), "quiet_until": quiet_until,
             "orchestrator": rt.orchestrator.status(), "path": str(rt.app.day_plan_path)}
 
@@ -46,5 +47,8 @@ async def check_now(rt: RuntimeDep) -> dict[str, Any]:
 @router.post("/dayplan/resume")
 async def resume(rt: RuntimeDep, memory: MemoryDep) -> dict[str, Any]:
     """End the quiet period after a stop, so the orchestrator may start music again."""
-    await asyncio.to_thread(memory.end_quiet)
+    if rt.app.controls.continue_plan:
+        await rt.continue_day_plan()
+    else:
+        await asyncio.to_thread(memory.end_quiet)
     return await get_plan(rt)

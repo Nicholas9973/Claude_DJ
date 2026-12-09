@@ -1,9 +1,14 @@
 """The day plan: a rough outline of what music you want when, read by the orchestrator.
 
-It lives in ``day_plan.toml`` (project root), so you can edit it by hand, on the
+It lives in ``day_plan.local.toml`` when present at startup, otherwise in
+``day_plan.toml`` (project root). You can edit it by hand, on the
 GUI's Day page, or through the curator. Times can be fixed (``"13:00"``) or
 relative to when you wake up or go to bed (``"wake"``, ``"wake+90m"``,
 ``"sleep-1h"``), so a later weekend wake-up moves the morning with it.
+
+A bedtime earlier than wake-up means after midnight (``sleep = "01:00"``). The
+hours after midnight then still belong to the evening before: its parts of the
+day, its bedtime and whether it was a weekday or the weekend.
 
 The file is read again on every check, so edits apply straight away.
 """
@@ -19,7 +24,14 @@ from typing import Any
 
 from music_agent.config import PROJECT_ROOT
 
-DAY_PLAN_PATH = PROJECT_ROOT / "day_plan.toml"
+
+def default_plan_path(root: Path = PROJECT_ROOT) -> Path:
+    """Use the household's private copy for both reads and edits when present."""
+    private = root / "day_plan.local.toml"
+    return private if private.is_file() else root / "day_plan.toml"
+
+
+DAY_PLAN_PATH = default_plan_path()
 DAYS = ("all", "weekdays", "weekend")
 _RELATIVE = re.compile(r"^(wake|sleep)\s*(?:([+-])\s*(\d+)\s*(h|m|min)?)?$")
 
@@ -29,6 +41,7 @@ HEADER = """\
 # Edit it here, on the GUI's Day page, or ask the curator. Changes apply at the next check.
 #
 # Times are "HH:MM", or relative to waking up / going to bed: "wake", "wake+90m", "sleep-1h".
+# A bedtime earlier than wake-up is after midnight (sleep = "01:00" = 1 am the next night).
 # A slot lasts until the next one starts. days = "all", "weekdays" or "weekend".
 # At bedtime (sleep), the day plan's own music fades out and stops; music you chose is left alone.
 # quiet = true means: don't start music then (music already playing is left alone).
@@ -71,7 +84,8 @@ class DayPlan:
         enabled: The orchestrator runs only when this is true.
         wake: When you get up on weekdays, ``"HH:MM"``.
         sleep: Weekday bedtime: no music is started after it, and the
-            orchestrator's own music fades out.
+            orchestrator's own music fades out. Earlier than ``wake`` means
+            after midnight (Friday night counts as a weekday).
         weekend_wake: Wake-up on Saturday and Sunday.
         weekend_sleep: Bedtime on Saturday and Sunday.
         check_every_minutes: How often the speakers are checked (cheap; Claude
@@ -101,52 +115,64 @@ class DayPlan:
         return day.weekday() >= 5
 
     def wake_sleep(self, day: date) -> tuple[time, time]:
-        """Wake-up and bedtime on this day."""
+        """Wake-up and bedtime on this day, as clock times (bedtime may be after midnight)."""
         if self.is_weekend(day):
             return parse_clock(self.weekend_wake), parse_clock(self.weekend_sleep)
         return parse_clock(self.wake), parse_clock(self.sleep)
 
-    def slots_for(self, day: date) -> list[tuple[time, Slot]]:
-        """The slots that apply on this day with their start times, earliest first."""
+    def window(self, day: date) -> tuple[datetime, datetime]:
+        """When this day's waking hours start and end; the end is the next date if bedtime is after midnight."""
+        wake, sleep = self.wake_sleep(day)
+        return datetime.combine(day, wake), at_bedtime(day, wake, sleep)
+
+    def plan_day(self, now: datetime) -> date:
+        """The day of the plan ``now`` belongs to: yesterday until a bedtime after midnight, else today."""
+        yesterday = now.date() - timedelta(days=1)
+        return yesterday if now < self.window(yesterday)[1] else now.date()
+
+    def slots_for(self, day: date) -> list[tuple[datetime, Slot]]:
+        """The slots that apply on this day with their start moments, earliest first."""
         wake, sleep = self.wake_sleep(day)
         weekend = self.is_weekend(day)
-        out = [(resolve_time(s.start, wake, sleep), s) for s in self.slots
+        out = [(resolve_at(s.start, day, wake, sleep), s) for s in self.slots
                if s.days == "all" or (s.days == "weekend") == weekend]
         return sorted(out, key=lambda pair: pair[0])
 
     def awake(self, now: datetime) -> bool:
         """Between wake-up and bedtime."""
-        wake, sleep = self.wake_sleep(now.date())
-        return wake <= now.time() < sleep
+        wake, sleep = self.window(self.plan_day(now))
+        return wake <= now < sleep
 
-    def current(self, now: datetime) -> tuple[time, Slot] | None:
+    def current(self, now: datetime) -> tuple[datetime, Slot] | None:
         """The slot in effect now (the first one before it starts), or None outside waking hours."""
         if not self.awake(now):
             return None
-        slots = self.slots_for(now.date())
-        started = [pair for pair in slots if pair[0] <= now.time()]
+        slots = self.slots_for(self.plan_day(now))
+        started = [pair for pair in slots if pair[0] <= now]
         return started[-1] if started else (slots[0] if slots else None)
 
     def volume_changes_until(self, now: datetime) -> int:
-        """The sum of today's ``volume_change`` of every part that has begun by ``now``."""
+        """The sum of the day's ``volume_change`` of every part that has begun by ``now``."""
         if not self.awake(now):
             return 0
-        return sum(s.volume_change for t, s in self.slots_for(now.date()) if t <= now.time())
+        return sum(s.volume_change for t, s in self.slots_for(self.plan_day(now)) if t <= now)
 
-    def upcoming(self, now: datetime) -> tuple[time, Slot] | None:
-        """The next slot to start today, if any."""
-        sleep = self.wake_sleep(now.date())[1]
-        return next(((t, s) for t, s in self.slots_for(now.date()) if now.time() < t < sleep), None)
+    def upcoming(self, now: datetime) -> tuple[datetime, Slot] | None:
+        """The next slot to start before this day's bedtime, if any."""
+        day = self.plan_day(now)
+        sleep = self.window(day)[1]
+        return next(((t, s) for t, s in self.slots_for(day) if now < t < sleep), None)
 
     def today(self, now: datetime) -> dict[str, Any]:
         """Today's outline in plain data: wake, sleep and each slot with its time."""
-        wake, sleep = self.wake_sleep(now.date())
+        day = self.plan_day(now)
+        wake, sleep = self.wake_sleep(day)
         current = self.current(now)
         return {
-            "date": now.strftime("%A %Y-%m-%d"), "weekend": self.is_weekend(now.date()),
+            "date": day.strftime("%A %Y-%m-%d"), "weekend": self.is_weekend(day),
             "wake": f"{wake:%H:%M}", "sleep": f"{sleep:%H:%M}",
             "slots": [{"time": f"{t:%H:%M}", **slot_dict(s), "now": current is not None and current[1] is s}
-                      for t, s in self.slots_for(now.date())],
+                      for t, s in self.slots_for(day)],
         }
 
     def as_dict(self) -> dict[str, Any]:
@@ -167,28 +193,70 @@ def parse_clock(text: str) -> time:
         raise ValueError(f"'{text}' is not a time like 07:30") from None
 
 
+def at_bedtime(day: date, wake: time, sleep: time) -> datetime:
+    """Bedtime of this day as a moment: on the next date when it is earlier than wake-up.
+
+    Args:
+        day: The day of the plan.
+        wake: Wake-up that day.
+        sleep: Bedtime that day.
+
+    Returns:
+        The moment of going to bed.
+    """
+    return datetime.combine(day + timedelta(days=1) if sleep <= wake else day, sleep)
+
+
+def resolve_at(start: str, day: date, wake: time, sleep: time) -> datetime:
+    """A slot's start moment on a day with this wake-up and bedtime.
+
+    A fixed time between midnight and a bedtime after midnight belongs to the
+    night after ``day`` (``"00:30"`` with ``sleep = "01:00"``).
+
+    Args:
+        start: ``"HH:MM"``, ``"wake"``, ``"wake+90m"``, ``"sleep-1h"``, ...
+        day: The day of the plan.
+        wake: Wake-up that day.
+        sleep: Bedtime that day.
+
+    Returns:
+        The moment the slot starts.
+
+    Raises:
+        ValueError: Not a time this understands, or it falls outside the day
+            (before its midnight, or at the next wake-up or later).
+    """
+    text = str(start).strip().lower()
+    m = _RELATIVE.match(text)
+    bedtime = at_bedtime(day, wake, sleep)
+    if not m:
+        clock = parse_clock(text)
+        late = bedtime.date() > day and clock <= sleep
+        return datetime.combine(day + timedelta(days=1) if late else day, clock)
+    base, sign, amount, unit = m.groups()
+    minutes = int(amount or 0) * (60 if unit == "h" else 1) * (-1 if sign == "-" else 1)
+    anchor = datetime.combine(day, wake) if base == "wake" else bedtime
+    moved = anchor + timedelta(minutes=minutes)
+    if not datetime.combine(day, time()) <= moved < datetime.combine(day + timedelta(days=1), wake):
+        raise ValueError(f"'{start}' falls outside the day")
+    return moved
+
+
 def resolve_time(start: str, wake: time, sleep: time) -> time:
-    """A slot's start on a day with this wake-up and bedtime.
+    """A slot's start as a time of day with this wake-up and bedtime (see ``resolve_at``).
 
     Args:
         start: ``"HH:MM"``, ``"wake"``, ``"wake+90m"``, ``"sleep-1h"``, ...
         wake: Wake-up that day.
-        sleep: Bedtime that day.
+        sleep: Bedtime that day (earlier than ``wake`` means after midnight).
+
+    Returns:
+        The clock time the slot starts.
 
     Raises:
         ValueError: Not a time this understands, or it falls outside the day.
     """
-    text = str(start).strip().lower()
-    m = _RELATIVE.match(text)
-    if not m:
-        return parse_clock(text)
-    base, sign, amount, unit = m.groups()
-    minutes = int(amount or 0) * (60 if unit == "h" else 1) * (-1 if sign == "-" else 1)
-    anchor = datetime.combine(date(2000, 1, 2), wake if base == "wake" else sleep)
-    moved = anchor + timedelta(minutes=minutes)
-    if moved.date() != anchor.date():
-        raise ValueError(f"'{start}' falls outside the day")
-    return moved.time()
+    return resolve_at(start, date(2000, 1, 3), wake, sleep).time()
 
 
 def from_dict(data: dict[str, Any]) -> DayPlan:
@@ -240,8 +308,9 @@ def check(plan: DayPlan) -> None:
     """Raise ValueError unless the plan makes sense."""
     for day in (date(2026, 1, 5), date(2026, 1, 10)):        # a Monday and a Saturday
         wake, sleep = plan.wake_sleep(day)
-        if not wake < sleep:
-            raise ValueError("Bedtime must be after wake-up on the same day")
+        if wake == sleep:
+            raise ValueError("Bedtime can't be the same as wake-up "
+                             "(a bedtime earlier than wake-up means after midnight)")
     if not 1 <= int(plan.check_every_minutes) <= 60:
         raise ValueError("check_every_minutes must be 1-60")
     if not 0 <= float(plan.quiet_after_stop_hours) <= 24:
@@ -259,7 +328,7 @@ def check(plan: DayPlan) -> None:
             raise ValueError(f"Slot {i}: volume_change must be between -30 and +30")
         for day in (date(2026, 1, 5), date(2026, 1, 10)):
             try:
-                resolve_time(s.start, *plan.wake_sleep(day))
+                resolve_at(s.start, day, *plan.wake_sleep(day))
             except ValueError as exc:
                 raise ValueError(f"Slot {i}: {exc}") from None
 

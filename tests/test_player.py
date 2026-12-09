@@ -47,6 +47,31 @@ def test_volume_source_outside_target_uses_first_target():
     assert house.coord_of[morn] is night and night.volume == morn.volume == 18
 
 
+def test_replace_upcoming_keeps_current_during_transition_and_orders_new_tracks():
+    player, house = make_player()
+    player.play([track("First"), track("Current", n=2), track("Old next", n=3)])
+    coord = house.by_name("Dining Room")
+    coord.current, coord.state, coord.play_mode = 1, "TRANSITIONING", "REPEAT_ALL"
+    player.play([track("New next", n=4), track("Then this", n=5)], mode="replace_upcoming")
+    assert [i.title for i in coord.queue_items] == ["First", "Current", "New next", "Then this"]
+    assert coord.current == 1 and coord.state == "TRANSITIONING" and coord.play_mode == "NORMAL"
+
+
+@pytest.mark.parametrize("mode", ["replace", "replace_upcoming"])
+def test_invalid_replacement_preserves_old_queue_and_external_source_is_left_alone(mode):
+    player, house = make_player()
+    player.play([track("First"), track("Second", n=2)])
+    coord = house.by_name("Dining Room")
+    bad = track("Unavailable", n=3)
+    player.provider.bad_refs.add(bad.ref)
+    with pytest.raises(PlayerError, match="None of the items"):
+        player.play([bad], mode=mode)
+    coord.get_current_media_info = lambda: {"uri": "x-sonos-htastream:TV"}
+    with pytest.raises(PlayerError, match="no Sonos queue"):
+        player.stop_after_track()
+    assert [i.title for i in coord.queue_items] == ["First", "Second"] and coord.state == "PLAYING"
+
+
 def test_volume_is_capped():
     player, house = make_player(volumes=(("Dining Room", 60), ("Night", 10)))
     result = player.play([track("A")])
@@ -63,6 +88,11 @@ def test_quiet_hours_block_start_but_force_overrides():
     with pytest.raises(PolicyError):
         player.resume()
     assert player.play([track("A")], force=True).queued
+
+
+def test_quiet_hours_turned_off_allow_night_play():
+    player, house = make_player(now=NIGHT, quiet_enabled=False)
+    assert player.play([track("A")]).queued
 
 
 def test_quiet_hours_cap_mode():

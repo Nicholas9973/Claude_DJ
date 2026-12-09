@@ -6,7 +6,7 @@ from abc import ABC, abstractmethod
 
 from music_agent.models import MediaItem, NowPlaying, PlayResult, RoomVolume
 
-MODES = ("replace", "append", "next")
+MODES = ("replace", "append", "next", "replace_upcoming")
 
 
 class PlayerError(Exception):
@@ -26,15 +26,17 @@ class Player(ABC):
 
     @abstractmethod
     def play(self, items: list[MediaItem], rooms: str | list[str] | None = None,
-             mode: str = "replace", force: bool = False) -> PlayResult:
+             mode: str = "replace", force: bool = False, *, identify_selection: bool = False) -> PlayResult:
         """Queue items and, if needed, start playback.
 
         Args:
             items: What to queue, in order.
             rooms: ``"all"``, room names, or None for the configured default.
             mode: ``"replace"`` = new queue and start; ``"append"`` = add to
-                the end; ``"next"`` = play after the current track.
+                the end; ``"next"`` = play after the current track;
+                ``"replace_upcoming"`` = finish this track and replace the rest.
             force: Ignore quiet hours (CLI only; never given to the agent).
+            identify_selection: Return the version and positions of the queued selection for the day plan.
 
         Returns:
             What was queued, what failed, and where it plays.
@@ -63,6 +65,10 @@ class Player(ABC):
     @abstractmethod
     def stop(self) -> None:
         """Stop playback."""
+
+    @abstractmethod
+    def stop_after_track(self) -> str:
+        """Make the current queue track the last one and return its title."""
 
     @abstractmethod
     def set_volume(self, level: int) -> int:

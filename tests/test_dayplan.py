@@ -19,6 +19,19 @@ def plan(**kw):
     return DayPlan(**{"enabled": True, "slots": slots, **kw})
 
 
+def test_private_plan_is_used_for_reads_and_edits(tmp_path):
+    shared = tmp_path / "day_plan.toml"
+    private = tmp_path / "day_plan.local.toml"
+    dayplan.save(plan(), shared)
+    original = shared.read_bytes()
+    assert dayplan.default_plan_path(tmp_path) == shared
+    private.write_bytes(original)
+    path = dayplan.default_plan_path(tmp_path)
+    assert path == private
+    dayplan.save(plan(wake="07:15"), path)
+    assert dayplan.load(path).wake == "07:15" and shared.read_bytes() == original
+
+
 def test_times_relative_to_waking_up_and_bedtime():
     wake, sleep = time(8), time(23)
     assert resolve_time("wake", wake, sleep) == time(8)
@@ -30,7 +43,11 @@ def test_times_relative_to_waking_up_and_bedtime():
         with pytest.raises(ValueError):
             resolve_time(bad, wake, sleep)
     with pytest.raises(ValueError, match="outside the day"):
-        resolve_time("sleep+2h", wake, sleep)
+        resolve_time("wake-9h", wake, sleep)         # the evening before
+    with pytest.raises(ValueError, match="outside the day"):
+        resolve_time("sleep+10h", wake, sleep)       # the next morning
+    assert resolve_time("sleep+1h", wake, sleep) == time(0)
+    assert resolve_time("sleep-1h", wake, time(1)) == time(0)   # bedtime after midnight
 
 
 def test_current_part_of_the_day_follows_weekday_and_weekend():
@@ -70,12 +87,12 @@ def test_missing_file_is_an_empty_plan_that_is_off(tmp_path):
 
 @pytest.mark.parametrize(("change", "message"), [
     ({"wake": "7"}, "not a time"),
-    ({"sleep": "07:00"}, "Bedtime must be after"),
+    ({"sleep": "08:00"}, "same as wake-up"),
     ({"colour": "blue"}, "Unknown day plan setting"),
     ({"check_every_minutes": 0}, "check_every_minutes"),
     ({"slots": [{"start": "wake"}]}, "needs a mood"),
     ({"slots": [{"start": "wake", "mood": "x", "days": "mondays"}]}, "days must be"),
-    ({"slots": [{"start": "sleep+3h", "mood": "x"}]}, "outside the day"),
+    ({"slots": [{"start": "sleep+10h", "mood": "x"}]}, "outside the day"),
     ({"slots": [{"start": "wake", "mood": "x", "colour": 9}]}, "unknown setting"),
     ({"morning_volume": 120}, "morning_volume must be 0-100"),
     ({"slots": [{"start": "wake", "mood": "x", "volume_change": 40}]}, "between -30 and \\+30"),
@@ -98,3 +115,19 @@ def test_volume_changes_add_up_through_the_day():
     assert p.morning_volume == 8 and p.slots[1].volume_change == 4
     assert [p.volume_changes_until(WEDNESDAY.replace(hour=h)) for h in (8, 9, 13, 15, 23)] == [0, 4, 4, 1, 0]
 
+
+
+def test_a_bedtime_after_midnight_belongs_to_the_evening_before():
+    p = plan(sleep="01:00", slots=[Slot("wake", "gentle"), Slot("22:00", "late"), Slot("00:30", "night"),
+                                   Slot("sleep-15m", "", quiet=True)])
+    friday_night = datetime(2026, 10, 17, 0, 15)       # Saturday 00:15, still Friday's plan
+    assert p.plan_day(friday_night) == datetime(2026, 10, 16).date()
+    assert p.awake(friday_night) and p.current(friday_night)[1].mood == "late"
+    assert p.upcoming(friday_night)[1].mood == "night"
+    assert p.current(friday_night.replace(minute=50))[1].quiet
+    assert not p.awake(friday_night.replace(hour=1))   # bedtime
+    assert p.plan_day(friday_night.replace(hour=1)) == friday_night.date()
+    assert p.today(friday_night)["date"].startswith("Friday")
+    assert [t.strftime("%d %H:%M") for t, _ in p.slots_for(WEDNESDAY.date())] == [
+        "14 08:00", "14 22:00", "15 00:30", "15 00:45"]
+    assert from_dict(p.as_dict()).sleep == "01:00"

@@ -362,6 +362,8 @@ textarea.cell-input { min-width: 320px; resize: vertical; white-space: pre-wrap;
 
 .kv { display: grid; grid-template-columns: max-content 1fr; gap: 6px 16px; font-size: 14px; }
 .kv dt { color: var(--muted); }
+.agent-picker { display: grid; gap: 4px; margin-bottom: 12px; color: var(--muted); font-size: 14px; }
+.agent-picker select { width: 100%; min-width: 0; }
 .kv dd { margin: 0; overflow-wrap: anywhere; }
 .bot-state { display: flex; align-items: center; gap: 10px; font-size: 18px; font-weight: 600; margin-bottom: 6px; }
 

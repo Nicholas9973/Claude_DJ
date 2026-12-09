@@ -52,7 +52,7 @@ def gui():
 
 def test_serves_the_page_and_scripts(gui):
     client, *_ = gui
-    assert "Claude" in client.get("/").text
+    assert "<title>Music DJ</title>" in client.get("/").text
     assert "PAGES" in client.get("/js/pages/index.js").text
     assert client.get("/docs").status_code == 200
 
@@ -414,7 +414,7 @@ def test_day_plan_page_edits_the_file_and_runs_the_orchestrator(gui, tmp_path):
     plan = {**page["plan"], "enabled": True, "slots": [{"start": "wake", "mood": "gentle folk"}]}
     assert client.put("/api/dayplan", json=plan).json()["plan"]["enabled"] is True
     assert "gentle folk" in runtime.app.day_plan_path.read_text(encoding="utf-8")
-    bad = client.put("/api/dayplan", json={**plan, "sleep": "06:00"})
+    bad = client.put("/api/dayplan", json={**plan, "sleep": plan["wake"]})
     assert bad.status_code == 400 and "Bedtime" in bad.json()["detail"]
     # Nothing is playing, so a check wakes the orchestrator agent (scripted here).
     checked = client.post("/api/dayplan/check").json()

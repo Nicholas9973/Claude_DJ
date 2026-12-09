@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import asyncio
+from datetime import timedelta
 
 import pytest
 
@@ -251,3 +252,33 @@ def test_a_version_the_speakers_refuse_is_passed_over_next_time():
     out = run(tools.play_tracks([{"title": "One More Time", "artist": "Daft Punk"}]))
     assert out["queued"] == 1 and first.ref in tools.provider.unplayable
 
+
+
+def test_tracks_played_lately_rest_unless_asked_for():
+    m = make_memory()
+    tools, _ = make_tools(memory=m)
+    tools.source = "auto"
+    run(tools.play_tracks([{"title": "So What", "artist": "Miles Davis"}]))
+    out = run(tools.play_tracks([{"title": "So What (Remastered)", "artist": "miles davis"},
+                                 {"title": "Pecadora", "artist": "Lila Downs"}], mode="append"))
+    assert out["queued"] == 1 and out["resting"] == ["So What (Remastered) - miles davis"]
+    assert "left out" in out["resting_note"]
+    # The day plan can't override it; the person naming the song can.
+    again = [{"title": "So What", "artist": "Miles Davis"}]
+    assert run(tools.play_tracks(again, asked_for=True))["queued"] == 0
+    tools.source = "dj"
+    assert run(tools.play_tracks(again, asked_for=True))["queued"] == 1
+    assert "resting" in run(tools.play_tracks(again))
+    # After the rest it plays again; 0 days turns resting off.
+    m._now.t += timedelta(days=5)
+    assert run(tools.play_tracks(again))["queued"] == 1
+    m.set_tuning("rest_track_days", 0)
+    assert run(tools.play_tracks(again))["queued"] == 1
+
+
+def test_quiz_samples_and_the_gui_are_not_rested():
+    m = make_memory()
+    tools, _ = make_tools(memory=m)
+    for source in ("dj", "curator", "gui"):
+        tools.source = source
+        assert run(tools.play_tracks([{"title": "Pecadora", "artist": "Lila Downs"}]))["queued"] == 1

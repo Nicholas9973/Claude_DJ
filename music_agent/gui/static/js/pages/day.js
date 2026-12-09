@@ -53,12 +53,12 @@ export default {
         h("dl", { class: "kv" },
           h("dt", {}, "Running here"), h("dd", {}, o.running ? "yes" : "no (started with --no-bot or --no-orchestrator)"),
           h("dt", {}, "Last check"), h("dd", {}, last ? `${ago(last.time)}: ${last.reason}` : "not yet"),
-          h("dt", {}, "Claude runs today"), h("dd", {}, `${o.runs_today} of at most ${o.max_runs_per_day}`),
+          h("dt", {}, "Agent runs today"), h("dd", {}, `${o.runs_today} of at most ${o.max_runs_per_day}`),
           h("dt", {}, "After a stop"), h("dd", {}, quiet
             ? h("span", {}, `quiet until ${quiet.slice(11, 16)} `,
               h("button", { class: "btn small", onclick: resume }, "Resume now"))
             : `stays quiet for ${plan.quiet_after_stop_hours} h`)),
-        h("button", { class: "btn", disabled: o.busy, onclick: checkNow, title: "Run the check now (may ask Claude)" },
+        h("button", { class: "btn", disabled: o.busy, onclick: checkNow, title: "Run the check now (may ask the orchestrator)" },
           icon("refresh"), o.busy ? "Checking…" : "Check now"));
     }
 
@@ -162,7 +162,7 @@ export default {
       drawSlots();
       editor.replaceChildren(
         h("h2", {}, "Plan"),
-        h("p", { class: "hint muted" }, "Times are HH:MM or relative to waking up / bedtime (wake, wake+90m, sleep-1h). A part lasts until the next one starts. The volume is reset to the morning volume when you wake up; after that each part's change is added to whatever it is then, so your own adjustments are kept. Saved to ", h("code", {}, "day_plan.toml"), "."),
+        h("p", { class: "hint muted" }, "Times are HH:MM or relative to waking up / bedtime (wake, wake+90m, sleep-1h). A part lasts until the next one starts. The volume is reset to the morning volume when you wake up; after that each part's change is added to whatever it is then, so your own adjustments are kept. Saved to ", h("code", {}, data.path.split(/[\\/]/).pop()), "."),
         h("div", { class: "day-settings" },
           field("Wake (weekdays)", "wake", { type: "time" }),
           field("Bedtime (weekdays)", "sleep", { type: "time" }),
