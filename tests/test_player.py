@@ -133,6 +133,69 @@ def test_now_playing_reports_group():
 
 
 # ------------------------------------------------------------------ stale speaker state (seen in bot.log)
+@pytest.mark.parametrize("fixed_hosts", [False, True])
+def test_offline_group_member_is_skipped_then_reappears(monkeypatch, fixed_hosts):
+    clock = 0
+    monkeypatch.setattr("music_agent.players.sonos.monotonic", lambda: clock)
+    player, house = make_player()
+    player.play([track("First")])
+    missing = house.by_name("Morn’")
+    player.set_room_volume(missing.player_name, 9)
+    if fixed_hosts:
+        player.config.sonos.hosts = [s.ip_address for s in house.speakers]
+        monkeypatch.setattr("soco.SoCo", house.by_name)
+    else:
+        monkeypatch.setattr("soco.discover", lambda timeout: set(house.speakers))
+    missing.online = False
+    player.refresh()
+    assert player.rooms() == ["Dining Room", "Night"]
+    assert player.now_playing().rooms == player.rooms()
+    assert [v.room for v in player.room_volumes()] == player.rooms()
+    with pytest.raises(PlayerError, match="isolate"):
+        player.play([track("Private")], rooms="Dining Room")
+    assert player.now_playing().title == "First"
+    assert player.play([track("Second")]).rooms == player.rooms()
+    player.set_volume(10)
+    player.set_room_volume("Night", 7)
+    assert missing.volume == 9 and player.balance.difference(missing.player_name) == -4
+    assert house.coord_of[missing] is house.by_name("Dining Room")
+    missing.online = True
+    clock += 61
+    assert player.rooms() == ["Dining Room", missing.player_name, "Night"]
+    assert player.now_playing().rooms == player.rooms()
+
+
+def test_discovery_recovers_from_a_fully_offline_household(monkeypatch):
+    player, house = make_player()
+    calls = []
+    monkeypatch.setattr("soco.discover", lambda timeout: calls.append(timeout) or set(house.speakers))
+    for spk in house.speakers:
+        spk.online = False
+    player.refresh()
+    for _ in range(2):
+        with pytest.raises(PlayerError, match="No reachable Sonos speakers"):
+            player.rooms()
+    assert len(calls) == 1
+    house.by_name("Night").online = True
+    player.speakers(refresh=True)
+    assert player.rooms() == ["Night"]
+
+
+def test_offline_coordinator_does_not_hide_another_playing_group(monkeypatch):
+    player, house = make_player()
+    dining, night = house.by_name("Dining Room"), house.by_name("Night")
+    player.play([track("Solo")], rooms="Night")
+    house.by_name("Morn’").join(dining)
+    dining.online = False
+    player._active_room = None
+    monkeypatch.setattr("soco.discover", lambda timeout: set(house.speakers))
+    player.refresh()
+    assert player.now_playing().rooms == ["Night"]
+    night.join(dining)
+    with pytest.raises(PlayerError, match="coordinator is unavailable"):
+        player.now_playing()
+
+
 def test_stale_group_is_healed_by_rereading_cache():
     player, house = make_player()
     house.by_name("Night").stale_reads = 1            # one stale read, fixed by clearing SoCo's cache

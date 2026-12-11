@@ -17,9 +17,12 @@ from __future__ import annotations
 import contextlib
 import functools
 import logging
+import threading
 from collections.abc import Callable
 from datetime import datetime
+from time import monotonic
 from typing import Any
+from xml.etree.ElementTree import ParseError
 
 import requests
 import soco
@@ -37,6 +40,8 @@ log = logging.getLogger(__name__)
 # Errors that usually mean "our picture of the speakers is out of date".
 TRANSIENT = (SoCoException, OSError, requests.RequestException)
 UNPLAYABLE_UPNP_ERROR = "800"   # the speaker refused this item (e.g. not licensed in this country)
+DISCOVERY_INTERVAL = 60        # rediscover rooms that come back online
+SPEAKER_PROBE_TIMEOUT = 1.5    # seconds for a direct, read-only device description request
 
 Rooms = str | list[str] | None
 
@@ -93,18 +98,21 @@ class SonosPlayer(Player):
         self._now = now_fn
         self.balance = balance or SpeakerBalance()
         self._speakers: list[soco.SoCo] | None = None
+        self._discovery_lock = threading.Lock()
+        self._next_discovery = monotonic() + DISCOVERY_INTERVAL
         self._active_room: str | None = None
 
     # ------------------------------------------------------------ speakers
     def refresh(self) -> None:
-        """Forget cached speakers and group state; the next call rediscovers them."""
-        for spk in self._speakers or []:
-            with contextlib.suppress(Exception):  # best effort
-                spk.zone_group_state.clear_cache()
-        self._speakers = None
+        """Invalidate the group state and make the next call check speaker availability."""
+        with self._discovery_lock:
+            for spk in self._speakers or []:
+                with contextlib.suppress(Exception):  # best effort
+                    spk.zone_group_state.clear_cache()
+            self._next_discovery = 0
 
     def speakers(self, refresh: bool = False) -> list[soco.SoCo]:
-        """Return all speakers, discovering them on first use.
+        """Return reachable speakers, periodically checking for rooms that have returned.
 
         Args:
             refresh: Discover again even if speakers are cached.
@@ -115,16 +123,35 @@ class SonosPlayer(Player):
         Raises:
             PlayerError: No speakers were found.
         """
-        if self._speakers is None or refresh:
-            cfg = self.config.sonos
-            if cfg.hosts:
-                found = [soco.SoCo(ip) for ip in cfg.hosts]
-            else:
-                found = list(soco.discover(timeout=cfg.discovery_timeout) or [])
-            if not found:
-                raise PlayerError("No Sonos speakers found on the network.")
-            self._speakers = sorted(found, key=lambda s: s.player_name)
-        return self._speakers
+        with self._discovery_lock:
+            if refresh or self._speakers is None or monotonic() >= self._next_discovery:
+                self._speakers = self._discover_reachable()
+                self._next_discovery = monotonic() + (DISCOVERY_INTERVAL if self._speakers else 5)
+            if not self._speakers:
+                raise PlayerError("No reachable Sonos speakers found on the network.")
+            return self._speakers
+
+    def _discover_reachable(self) -> list[soco.SoCo]:
+        """Check each advertised device directly. Sonos topology can retain an offline room."""
+        cfg = self.config.sonos
+        if cfg.hosts:
+            found = [soco.SoCo(ip) for ip in cfg.hosts]
+        else:
+            try:
+                found = soco.discover(timeout=cfg.discovery_timeout)
+            except TRANSIENT as exc:
+                log.warning("Sonos discovery failed: %s", exc)
+                found = None
+            found = found or self._speakers or []  # try known addresses when multicast misses
+        names = {}
+        for spk in found:
+            try:
+                info = spk.get_speaker_info(refresh=True, timeout=SPEAKER_PROBE_TIMEOUT)
+                if info:
+                    names[spk] = info.get("zone_name") or spk.player_name
+            except (*TRANSIENT, ParseError) as exc:
+                log.warning("Sonos speaker at %s is unavailable (%s).", spk.ip_address, type(exc).__name__)
+        return sorted(names, key=names.__getitem__)
 
     def any_speaker(self) -> soco.SoCo:
         """Return one speaker, e.g. for talking to the music service."""
@@ -197,15 +224,19 @@ class SonosPlayer(Player):
             raise StaleSpeakerState(f"'{spk.player_name}' is not reporting a group")
         return group
 
-    def _group(self, targets: list[soco.SoCo]) -> soco.SoCo:
+    def _group(self, targets: list[soco.SoCo], *, all_rooms: bool) -> soco.SoCo:
         """Make exactly ``targets`` one group and return its coordinator."""
         coord = self._volume_source(targets)
-        if self._group_of(coord).coordinator != coord:
+        group = self._group_of(coord)
+        reachable = self.speakers()
+        if group.coordinator != coord:
             coord.unjoin()
+        elif not all_rooms and any(s not in reachable and s in coord.visible_zones for s in group.members):
+            raise PlayerError("Can't isolate the requested rooms while their group includes an unavailable speaker.")
         for spk in targets:
             if spk is not coord and self._group_of(spk).coordinator != coord:
                 spk.join(coord)
-        for member in list(self._group_of(coord).members):
+        for member in self._members(coord):
             if member not in targets and member != coord:
                 member.unjoin()
         return coord
@@ -214,20 +245,28 @@ class SonosPlayer(Player):
         """Find the active group, including a selection playing in only one room."""
         speakers = self.speakers()
         preferred = next((s for s in speakers if s.player_name == self._active_room), None)
-        coord = self._group_of(preferred or self._volume_source(speakers)).coordinator
-        if len(self._members(coord)) == len(speakers) or self._state(coord) in ("PLAYING", "TRANSITIONING"):
-            return coord
-        seen = {coord}
-        for speaker in speakers:
-            other = self._group_of(speaker).coordinator
-            if other not in seen and self._state(other) in ("PLAYING", "TRANSITIONING"):
-                return other
-            seen.add(other)
-        return coord
+        first = preferred or self._volume_source(speakers)
+        seen = set()
+        fallback = None
+        for speaker in [first, *speakers]:
+            if speaker in seen:
+                continue
+            group = self._group_of(speaker)
+            coord = group.coordinator
+            if coord in seen or coord not in speakers:
+                continue
+            seen.add(coord)
+            fallback = fallback or coord
+            if group.members.issuperset(speakers) or self._state(coord) in ("PLAYING", "TRANSITIONING"):
+                return coord
+        if fallback is None:
+            raise PlayerError("The Sonos group coordinator is unavailable.")
+        return fallback
 
     def _members(self, coord: soco.SoCo) -> list[soco.SoCo]:
         """Speakers in the coordinator's group."""
-        return list(self._group_of(coord).members)
+        members = self._group_of(coord).members
+        return [s for s in self.speakers() if s in members]
 
     # ------------------------------------------------------------ safety
     def _check_start_allowed(self, force: bool) -> None:
@@ -379,8 +418,9 @@ class SonosPlayer(Player):
             if mode == "replace_upcoming" and state not in ("PAUSED_PLAYBACK", "STOPPED", "NO_MEDIA_PRESENT"):
                 raise PlayerError("Cannot tell whether the current song has finished.")
         self._check_start_allowed(force)
+        rooms = self.config.sonos.default_rooms if rooms is None else rooms
         targets = self._targets(rooms)
-        return True, self._group(targets), targets
+        return True, self._group(targets, all_rooms=isinstance(rooms, str) and rooms.strip().lower() == "all"), targets
 
     @_refresh_and_retry_once
     def pause(self) -> None:
@@ -493,7 +533,10 @@ class SonosPlayer(Player):
         reference = self._reference()
         if reference is not None:
             ref_volume = reference.volume
-            self.balance.save({s.player_name: s.volume - ref_volume for s in self.speakers() if s is not reference})
+            saved = self.balance.differences()
+            saved.pop(reference.player_name, None)
+            saved.update({s.player_name: s.volume - ref_volume for s in self.speakers() if s is not reference})
+            self.balance.save(saved)
         return applied
 
     def change_room_volume(self, room: str, delta: int) -> int:

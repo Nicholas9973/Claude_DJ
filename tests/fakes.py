@@ -37,6 +37,8 @@ class FakeSpeaker:
     def __init__(self, house, name, volume):
         self.house, self.player_name, self.volume = house, name, volume
         self.uid, self.queue_version = name, 1
+        self.ip_address = name
+        self.online = True
         self.queue_items, self.state, self.current = [], "STOPPED", 0
         self.play_mode = "NORMAL"
         self.avTransport = SimpleNamespace(RemoveTrackRangeFromQueue=self._remove_range)
@@ -46,6 +48,15 @@ class FakeSpeaker:
 
     def __repr__(self):
         return f"<{self.player_name}>"
+
+    def get_speaker_info(self, refresh=False, timeout=None):
+        if not self.online:
+            raise TimeoutError("speaker unavailable")
+        return {"zone_name": self.player_name}
+
+    @property
+    def visible_zones(self):
+        return set(self.house.speakers)
 
     @property
     def group(self):
